@@ -16,7 +16,7 @@ inside the Postgres plan, before the `order by` and the `limit`.
 [![Licence: Apache-2.0](https://img.shields.io/badge/licence-Apache--2.0-4a3fd0)](LICENSE)
 [![Postgres 14+](https://img.shields.io/badge/postgres-14%2B-336791)](sql/rebac.sql)
 [![Docs: pgrebac.com](https://img.shields.io/badge/docs-pgrebac.com-4a3fd0)](https://pgrebac.com)
-[![PGXN](https://badge.fury.io/pg/pg_rebac.svg)](https://pgxn.org/dist/pg_rebac/)
+[![PGXN: pg_rebac](https://img.shields.io/badge/PGXN-pg__rebac-336791)](https://pgxn.org/dist/pg_rebac/)
 [![npm: pg-rebac](https://img.shields.io/npm/v/pg-rebac?label=npm)](https://www.npmjs.com/package/pg-rebac)
 [![crates.io: rebacd](https://img.shields.io/crates/v/rebacd?label=rebacd)](https://crates.io/crates/rebacd)
 
