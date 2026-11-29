@@ -16,6 +16,9 @@ inside the Postgres plan, before the `order by` and the `limit`.
 [![Licence: Apache-2.0](https://img.shields.io/badge/licence-Apache--2.0-4a3fd0)](LICENSE)
 [![Postgres 14+](https://img.shields.io/badge/postgres-14%2B-336791)](sql/rebac.sql)
 [![Docs: pgrebac.com](https://img.shields.io/badge/docs-pgrebac.com-4a3fd0)](https://pgrebac.com)
+[![PGXN](https://badge.fury.io/pg/pg_rebac.svg)](https://pgxn.org/dist/pg_rebac/)
+[![npm: pg-rebac](https://img.shields.io/npm/v/pg-rebac?label=npm)](https://www.npmjs.com/package/pg-rebac)
+[![crates.io: rebacd](https://img.shields.io/crates/v/rebacd?label=rebacd)](https://crates.io/crates/rebacd)
 
 <p align="center">
   <img src="docs/img/two-readers.svg" width="760" alt="The same vector search run as two people. alice, who reads handbook and payroll, gets five rows from those two containers; bob, who reads handbook and deals, gets five rows from his. Filtered after retrieval instead, bob would get one row of five, because rows from a container he cannot read (board) take the other four places.">

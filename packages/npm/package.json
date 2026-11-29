@@ -1,7 +1,7 @@
 {
   "name": "pg-rebac",
   "version": "0.3.0",
-  "description": "pg_rebac's SQL, bundled: install the permission-aware fence into Postgres from your own migrations",
+  "description": "pg_rebac's SQL, bundled for Node: SpiceDB (Zanzibar) permissions enforced inside the Postgres query plan, so vector and full-text search return only rows a user may read",
   "license": "Apache-2.0",
   "type": "module",
   "main": "./dist/index.js",
@@ -34,10 +34,18 @@
   },
   "keywords": [
     "postgres",
+    "postgresql",
     "spicedb",
+    "zanzibar",
     "authorization",
     "rebac",
-    "permissions"
+    "permissions",
+    "access-control",
+    "row-level-security",
+    "pgvector",
+    "vector-search",
+    "rag",
+    "migrations"
   ],
   "publishConfig": {
     "access": "public"

@@ -37,7 +37,11 @@
     "authorization",
     "permissions",
     "pgvector",
-    "row level security"
+    "row level security",
+    "zanzibar",
+    "access control",
+    "vector search",
+    "rag"
   ],
   "meta-spec": {
     "version": "1.0.0",
