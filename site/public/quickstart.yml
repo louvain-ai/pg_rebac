@@ -153,7 +153,7 @@ configs:
         cat <<SQL
       select p.container, p.title
       from rebac.fenced_ids('$$1', 'passage', $$v, 5) f
-      join passage p on p.id::text = f.id
+      join passage p on p.id = f.id::bigint
       order by f.distance;
       SQL
       }

@@ -6,7 +6,7 @@ import { readers } from "../data/demo";
 <figure class="readers" aria-labelledby="readers-cap">
   <pre class="readers-q" tabindex="0"><code><span class="k">select</span> p.title
 <span class="k">from</span> <span class="f">rebac.fenced_ids</span>(:who, <span class="s">'passage'</span>, :query, 5) f
-<span class="k">join</span> passage p <span class="k">on</span> p.id::text = f.id
+<span class="k">join</span> passage p <span class="k">on</span> p.id = f.id::bigint
 <span class="k">order by</span> f.distance;  <span class="c">-- "salary pay review"</span></code></pre>
   <div class="readers-pair">
     {readers.map((r) => (

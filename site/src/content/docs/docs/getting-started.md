@@ -30,7 +30,7 @@ set rebac.tenant = 'acme';
 -- 1. One vector search, fenced inside the query: the 5 nearest passages alice may read.
 select p.container, p.title
 from rebac.fenced_ids('alice', 'passage', '[1,0.05,0.2]'::vector, 5) f
-join passage p on p.id::text = f.id
+join passage p on p.id = f.id::bigint
 order by f.distance;
  container |       title
 -----------+-------------------
@@ -44,7 +44,7 @@ order by f.distance;
 -- The same search as bob: different rows, still 5.
 select p.container, p.title
 from rebac.fenced_ids('bob', 'passage', '[1,0.05,0.2]'::vector, 5) f
-join passage p on p.id::text = f.id
+join passage p on p.id = f.id::bigint
 order by f.distance;
  container |       title
 -----------+--------------------
@@ -75,7 +75,7 @@ commit;
 -- bob, the same search straight after the commit: no deals.
 select p.container, p.title
 from rebac.fenced_ids('bob', 'passage', '[1,0.05,0.2]'::vector, 5) f
-join passage p on p.id::text = f.id
+join passage p on p.id = f.id::bigint
 order by f.distance;
  container |       title
 -----------+-------------------
@@ -227,6 +227,9 @@ commit;
 ```
 
 The board minutes are closest to the query and are not returned: priya cannot view `board`.
+
+`fenced_ids` returns each `id` as text. Cast it to your key's type in the join (`p.id = f.id::bigint` here), not the
+key to text, so the join uses the table's primary key.
 
 `rebac.fenced_ids` picks the path by the reader's breadth: below `exact_below_rows` candidate rows (5,000) it sorts
 them exactly, with full recall; above it, it runs the HNSW scan with `hnsw.iterative_scan = relaxed_order` and a
