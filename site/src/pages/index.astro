@@ -151,7 +151,7 @@ const description =
         <pre class="code block transcript" tabindex="0"><code><span class="c">-- 1. One vector search, fenced inside the query: the 5 nearest passages alice may read.</span>
 <span class="k">select</span> p.container, p.title
 <span class="k">from</span> <mark><span class="f">rebac.fenced_ids</span>(<span class="s">'alice'</span>, <span class="s">'passage'</span>, <span class="s">'[1,0.05,0.2]'</span>::vector, 5)</mark> f
-<span class="k">join</span> passage p <span class="k">on</span> p.id::text = f.id
+<span class="k">join</span> passage p <span class="k">on</span> p.id = f.id::bigint
 <span class="k">order by</span> f.distance;
  handbook  | Annual pay review
  payroll   | Salary bands 2026
