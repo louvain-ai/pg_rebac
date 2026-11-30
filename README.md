@@ -2,16 +2,15 @@
 
 **Search everything. Return only what's authorized.**
 
-Native relationship-based authorization for PostgreSQL, pgvector and AI retrieval: SpiceDB permissions, enforced
-inside the Postgres plan, before the `order by` and the `limit`.
+Filtering search results by permission after retrieval does not work. Fetch the top 20 passages, drop the ones the user
+may not read, and someone who can read 5% of the corpus gets about one of their 20. Whatever was computed before the
+filter (a result count, a snippet, a facet, the ranking itself) was computed over rows they may not read, and says
+something about them.
 
-- **Fenced ANN in 4 to 7 ms at 5% to 50% reader breadth**, all k rows at recall 0.90 to 0.96: p50 of 10 queries,
-  one client, 500,000 synthetic 128-dimension passages, warm cache, through the `in` form, before 0.1.0
-  (`rebac.fenced_ids`, which 0.3 uses, at 100,000 people: below). At 768 dimensions with skewed containers the
-  same readers took 3 to 29 ms (p99 5 to 61 ms), on synthetic data where recall says little (unfenced HNSW scored
-  0.09 too). Method and limits: [the studies](docs/planner.md).
-- **No remote authorization call on a warm read.** A projected principal's fenced query reads local tables only.
-  The first read of a principal asks the daemon once (`RB404`, then retry).
+pg_rebac puts your SpiceDB permission inside the Postgres plan, before the `order by` and the `limit`, so a search
+ranks and counts only rows its reader may see. It is plain SQL, not an extension: one file installed with `psql` on
+Postgres 14 or later, no `create extension` and no superuser, plus a daemon, `rebacd`, that keeps a local projection of
+the permission in step with SpiceDB.
 
 [![Licence: Apache-2.0](https://img.shields.io/badge/licence-Apache--2.0-4a3fd0)](LICENSE)
 [![Postgres 14+](https://img.shields.io/badge/postgres-14%2B-336791)](sql/rebac.sql)
@@ -24,8 +23,15 @@ inside the Postgres plan, before the `order by` and the `limit`.
   <img src="docs/img/two-readers.svg" width="760" alt="The same vector search run as two people. alice, who reads handbook and payroll, gets five rows from those two containers; bob, who reads handbook and deals, gets five rows from his. Filtered after retrieval instead, bob would get one row of five, because rows from a container he cannot read (board) take the other four places.">
 </p>
 
+Run it with Docker, nothing to clone ([what it prints](#try-it-in-one-command)):
+
+```sh
+docker compose -f <(curl -fsSL https://pgrebac.com/quickstart.yml) run --rm demo
+```
+
 SpiceDB stays the authority for who may read what. pg_rebac keeps a local, indexed projection of one permission, and
-gives every query the same fence. For a vector search, the k nearest rows a person may read:
+gives every query the same fence. A warm read touches local tables only; the first read of a principal asks the daemon
+once (`RB404`, then retry). For a vector search, the k nearest rows a person may read:
 
 ```sql
 set local rebac.tenant = 'acme';
@@ -35,9 +41,10 @@ join passage p on p.id = f.id::bigint
 order by f.distance;
 ```
 
-`rebac.fenced_ids` counts the reader's candidate rows and sorts them exactly when there are few, or runs the HNSW
-scan with a fence probe per candidate when there are many (see "Vector search" below). For any other filter, put
-the set in the `where` clause:
+`f.id` is text: cast it to your key's type, as here, so the join uses the table's primary key. `rebac.fenced_ids`
+counts the reader's candidate rows and sorts them exactly when there are few, or runs the HNSW scan with a fence probe
+per candidate when there are many (see "Vector search" below). For any other filter, put the set in the `where`
+clause:
 
 ```sql
 select * from ticket
@@ -73,7 +80,7 @@ set rebac.tenant = 'acme';
 -- 1. One vector search, fenced inside the query: the 5 nearest passages alice may read.
 select p.container, p.title
 from rebac.fenced_ids('alice', 'passage', '[1,0.05,0.2]'::vector, 5) f
-join passage p on p.id::text = f.id
+join passage p on p.id = f.id::bigint
 order by f.distance;
  container |       title
 -----------+-------------------
@@ -87,7 +94,7 @@ order by f.distance;
 -- The same search as bob: different rows, still 5.
 select p.container, p.title
 from rebac.fenced_ids('bob', 'passage', '[1,0.05,0.2]'::vector, 5) f
-join passage p on p.id::text = f.id
+join passage p on p.id = f.id::bigint
 order by f.distance;
  container |       title
 -----------+--------------------
@@ -118,7 +125,7 @@ commit;
 -- bob, the same search straight after the commit: no deals.
 select p.container, p.title
 from rebac.fenced_ids('bob', 'passage', '[1,0.05,0.2]'::vector, 5) f
-join passage p on p.id::text = f.id
+join passage p on p.id = f.id::bigint
 order by f.distance;
  container |       title
 -----------+-------------------
@@ -184,11 +191,10 @@ examples/pg-rebac/run.sh
 
 Because a search engine's `limit` runs before your filter, and everything it computed on the way leaks.
 
-- **Top-k starvation.** Fetch the top 20, drop what the user may not read, and a user who reads 5% of the corpus gets
-  about one row. [`docs/planner.md`](docs/planner.md) measures the in-database version of the same mistake (pgvector's
-  HNSW scan with `hnsw.iterative_scan = off`, so the filter only sees the scan's first candidates) on 500,000
-  passages: readers of 5%, 10% and 30% breadth got **8%, 20% and 62% of k**, with no error. The quickstart shows it on
-  seventeen rows: bob asks for five and gets one.
+- **Top-k starvation.** The one row in 20 above is the application-side version. [`docs/planner.md`](docs/planner.md)
+  measures the in-database version of the same mistake (pgvector's HNSW scan with `hnsw.iterative_scan = off`, so the
+  filter only sees the scan's first candidates) on 500,000 passages: readers of 5%, 10% and 30% breadth got **8%, 20%
+  and 62% of k**, with no error. The quickstart shows it on seventeen rows: bob asks for five and gets one.
 - **Over-fetching to compensate costs latency and still has no floor.** To fill k rows for a reader of breadth b you
   must fetch about k/b candidates and hope; a narrow reader needs hundreds of times k. Fenced inside the plan with
   `relaxed_order`, readers of 5% to 50% breadth got **all k rows at recall 0.90 to 0.96 in 4 to 7 ms**, against
@@ -323,9 +329,11 @@ Use `rebac.fenced_ids(p, tbl, q, k)`. It counts the reader's candidate rows up t
 5,000) and sorts them exactly below it, with full recall, or runs the HNSW scan with `relaxed_order` and a fence probe
 per candidate above it, so every reader gets all k rows on the path that is fast for its breadth.
 
-- At 100,000 people (100,000 containers, 768 dimensions, k = 20), it answered a reader of 1,125 containers in 13.7 ms
-  p50 (exact, recall 1.0) and a reader of 21,000 in 20.1 ms (ANN, recall 0.965)
-  ([`docs/planner.md`](docs/planner.md#measured-at-100000-people)).
+- At 100,000 people (100,000 containers, 200,000 passages of 768 dimensions, k = 20, one client, 300 queries per
+  reader), 0.3 answered a reader of 1,125 containers in 13.7 ms p50 and 14.9 ms p95 on the exact path, recall 1.0, and
+  a reader of 21,000 containers in 20.1 ms p50 and 32.1 ms p95 on the ANN path, recall 0.965. Group grants are held
+  once, so the projection took 0.30 GB where 0.2's per-person rows took 26.9 GB. Set-up and limits:
+  [`docs/planner.md`](docs/planner.md#measured-at-100000-people).
 - Without `relaxed_order` a fenced HNSW scan silently returns fewer than k rows: 8% of k at 5% breadth, 20% at 10%,
   62% at 30%, on the planner study's 500,000 passages.
 - Narrow readers belong on the exact path: below about 5,000 candidate rows it is both faster and complete (4.9 ms
