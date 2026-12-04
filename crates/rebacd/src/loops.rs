@@ -163,7 +163,7 @@ async fn refresh_resources(ctx: &Ctx, claimed: Vec<tokio_postgres::Row>) -> anyh
     Ok(())
 }
 
-/// Who views a resource now, per SpiceDB: the subjects of the projected subject type, and the subject sets of each
+/// Who views a resource now, per SpiceDB: the subjects of each projected subject type, and the subject sets of each
 /// `(type, relation)` in `sets` (`group:acme/eng#member`).
 async fn viewers(
     ctx: &Ctx,
@@ -173,17 +173,14 @@ async fn viewers(
 ) -> Result<Vec<String>, tonic::Status> {
     let perm = &ctx.projection.permission;
     let deadline = ctx.config.deadline();
-    let mut out = ctx
-        .spicedb
-        .lookup_subjects(
-            resource,
-            perm,
-            &ctx.projection.subject_type,
-            None,
-            token,
-            deadline,
-        )
-        .await?;
+    let mut out = Vec::new();
+    for ty in &ctx.projection.subject_types {
+        out.extend(
+            ctx.spicedb
+                .lookup_subjects(resource, perm, ty, None, token, deadline)
+                .await?,
+        );
+    }
     for (ty, rel) in sets {
         out.extend(
             ctx.spicedb
@@ -395,7 +392,7 @@ async fn head_token(ctx: &Ctx) -> anyhow::Result<String> {
         .head_revision(
             &probe(&p.resource_type),
             &p.permission,
-            &probe(&p.subject_type),
+            &probe(p.default_subject_type()),
             ctx.config.deadline(),
         )
         .await?)
@@ -451,7 +448,7 @@ async fn catch_up_target(ctx: &Ctx) -> anyhow::Result<CatchUp> {
 /// prefix, so it maps to nobody (G5); the loop also drops it before `rebac.apply_watch` sees it.
 pub const WATCH_MARKER: &str = "__rebac_watch_marker";
 
-/// Touch `<resource_type>:__rebac_watch_marker#<a direct relation>@<subject_type>:__rebac_watch_marker` and return the
+/// Touch `<resource_type>:__rebac_watch_marker#<a direct relation>@<default subject type>:__rebac_watch_marker` and return the
 /// token SpiceDB wrote it at. A TOUCH of an unchanged relationship still writes a revision, and Watch reports it.
 async fn write_marker(ctx: &Ctx) -> anyhow::Result<String> {
     let p = &ctx.projection;
@@ -475,7 +472,7 @@ async fn write_marker(ctx: &Ctx) -> anyhow::Result<String> {
         touch: true,
         resource: format!("{}:{WATCH_MARKER}", p.resource_type),
         relation: rel.clone(),
-        subject: format!("{}:{WATCH_MARKER}", p.subject_type),
+        subject: format!("{}:{WATCH_MARKER}", p.default_subject_type()),
     };
     ctx.spicedb
         .write(&[op], ctx.config.deadline())
@@ -483,7 +480,7 @@ async fn write_marker(ctx: &Ctx) -> anyhow::Result<String> {
         .map_err(|e| {
             anyhow::anyhow!(
                 "SpiceDB refused the Watch marker {}:{WATCH_MARKER}#{rel}@{}:{WATCH_MARKER} ({:?}); the relation must accept {} directly",
-                p.resource_type, p.subject_type, e.code(), p.subject_type
+                p.resource_type, p.default_subject_type(), e.code(), p.default_subject_type()
             )
         })?
         .ok_or_else(|| anyhow::anyhow!("SpiceDB wrote the Watch marker at no token"))

@@ -33,13 +33,14 @@ create table if not exists rebac.config (
 );
 
 insert into rebac.config (key, value) values
-  -- What is projected: the SpiceDB resource type, its permission, and the subject type principals read as.
+  -- What is projected: the SpiceDB resource type, its permission, and the subject types principals read as (a
+  -- comma-separated list, the first the default: 'user,key' reads 'alice' as a user and 'key:01K' as a key).
   ('resource_type', 'container'),
   ('permission', 'view'),
   ('subject_type', 'user'),
   -- Object ids are '<tenant><sep><id>'; '' when ids carry no tenant prefix.
   ('tenant_separator', '/'),
-  -- A principal also reads as '<subject_type>:<tenant><sep><principal>'.
+  -- A principal also reads as '<its subject type>:<tenant><sep><its id>' (rebac.implicit_subject).
   ('implicit_subject', 'true'),
   -- Liveness: reads fail closed (RB503) when the daemon's heartbeat is older; 0 turns it off.
   ('max_staleness_ms', '5000'),
@@ -328,6 +329,35 @@ language sql immutable parallel safe as $$ select split_part(ref, ':', 1) $$;
 create or replace function rebac.obj_id(ref text) returns text
 language sql immutable parallel safe as $$ select substr(ref, strpos(ref, ':') + 1) $$;
 
+-- The subject types principals read as ('subject_type', a comma-separated list), the default first.
+create or replace function rebac.subject_types() returns text[]
+language sql stable parallel safe as $$
+  select string_to_array(replace(rebac.setting('subject_type'), ' ', ''), ',')
+$$;
+
+-- A principal's subject type: 'key:01K' names one of the subject types, and a name without a type reads as the
+-- default's. A name whose type is not one of them has none, and reads as no implicit subject.
+create or replace function rebac.principal_type(p text) returns text
+language sql stable parallel safe as $$
+  select case when strpos(p, ':') = 0 then (rebac.subject_types())[1]
+              when split_part(p, ':', 1) = any(rebac.subject_types()) then split_part(p, ':', 1) end
+$$;
+
+-- A principal's implicit subject in tenant t: 'alice' is 'user:acme/alice', and 'key:01K' is 'key:acme/01K'.
+create or replace function rebac.implicit_subject(t text, p text) returns text
+language sql stable parallel safe as $$
+  select rebac.principal_type(p) || ':' || rebac.prefix(t) || substr(p, strpos(p, ':') + 1)
+$$;
+
+-- Its inverse: the principal a subject of one of the subject types names in tenant t, or NULL for any other subject
+-- (another type, or another tenant's prefix).
+create or replace function rebac.implicit_principal(t text, subj text) returns text
+language sql stable parallel safe as $$
+  select case when rebac.obj_type(subj) = (rebac.subject_types())[1] then rebac.strip(t, rebac.obj_id(subj))
+              when rebac.obj_type(subj) = any(rebac.subject_types())
+                then rebac.obj_type(subj) || ':' || rebac.strip(t, rebac.obj_id(subj)) end
+$$;
+
 -- 'group:acme/eng#member' as the set_grant table spells it in tenant t: 'group:eng#member'.
 create or replace function rebac.set_ref(t text, ref text) returns text
 language sql stable parallel safe as $$
@@ -351,8 +381,8 @@ language sql stable as $$
   select s from (
     select subject as s from rebac.subject where tenant = t and principal = p and trusted and not rebac.is_node(p)
     union
-    select rebac.setting('subject_type') || ':' || rebac.prefix(t) || p
-    where rebac.setting('implicit_subject') = 'true' and not rebac.is_node(p)
+    select rebac.implicit_subject(t, p)
+    where rebac.setting('implicit_subject') = 'true' and not rebac.is_node(p) and rebac.principal_type(p) is not null
     union
     select case when rebac.obj_id(substr(p, 2)) = '*' then substr(p, 2)
                 else rebac.obj_type(substr(p, 2)) || ':' || rebac.prefix(t) || split_part(rebac.obj_id(substr(p, 2)), '#', 1)
@@ -370,10 +400,9 @@ create or replace function rebac.principals_of(t text, subj text) returns setof 
 language sql stable as $$
   select principal from rebac.subject where tenant = t and subject = subj and trusted
   union
-  select rebac.strip(t, rebac.obj_id(subj))
+  select rebac.implicit_principal(t, subj)
   where rebac.setting('implicit_subject') = 'true'
-    and rebac.obj_type(subj) = rebac.setting('subject_type')
-    and rebac.strip(t, rebac.obj_id(subj)) is not null
+    and rebac.implicit_principal(t, subj) is not null
     and strpos(subj, '#') = 0
     and rebac.obj_id(subj) <> '*'   -- a wildcard names no principal: its removal narrows every holder instead
   union
@@ -395,7 +424,8 @@ language sql stable parallel safe as $$
       and ps.principal in (
         select m.node from rebac.node_member m where m.tenant = t and m.principal = p
         union all
-        select '#' || rebac.setting('subject_type') || ':*' where rebac.setting('implicit_subject') = 'true'
+        select '#' || rebac.principal_type(p) || ':*'
+        where rebac.setting('implicit_subject') = 'true' and rebac.principal_type(p) is not null
         union all
         select '#' || rebac.obj_type(su.subject) || ':*' from rebac.subject su
         where su.tenant = t and su.principal = p and su.trusted and strpos(su.subject, '#') = 0)

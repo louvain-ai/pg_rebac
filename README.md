@@ -228,6 +228,9 @@ from SpiceDB, and `rebacd verify --all-tenants --shadow` compares the two and fa
     its cap, or SpiceDB could not be asked.
 
   A missing `rebac.tenant` is an error too, `RB400`.
+- **More than one kind of reader.** `subject_type` in `rebac.config` is a list, the first the default: with `user,key`,
+  a principal `alice` reads as SpiceDB's `user:<tenant>/alice`, and `key:01K` as `key:<tenant>/01K`, each looked up,
+  narrowed and verified as the other.
 - **Revocations in force at commit.** Write relationships with `rebac.write(op, resource, relation, subject)` in
   your own transaction. A deferred trigger removes every revocation it queued from the projection before the
   transaction commits, whether or not SpiceDB or the daemon is up. This holds for direct relations, arrows, subject

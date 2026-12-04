@@ -77,7 +77,7 @@ fn mirrored(ctx: &Ctx, closure: &Closure, ty: &str, prefix: &str, rel: &Relation
         (false, false) if via => {
             Mirrored::SetGrant(format!("{ty}:{id}"), rel.relation.clone(), set)
         }
-        (_, true) if sobj.object_type == ctx.projection.subject_type => {
+        (_, true) if ctx.projection.subject_types.contains(&sobj.object_type) => {
             Mirrored::Subject(format!("{}:{}", sobj.object_type, sobj.object_id))
         }
         _ => Mirrored::Nothing,
