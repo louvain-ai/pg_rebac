@@ -1674,6 +1674,29 @@ language sql volatile as $$
   select count(*) from gone
 $$;
 
+-- Whether writes (the ids rebac.write answered) have reached SpiceDB: true once every one is delivered, false while
+-- any waits in the outbox. A write SpiceDB refused is an error, never false forever, and so is an id that names no
+-- write of this tenant. A write no longer in the outbox was delivered before it was pruned: prune_outbox keeps every
+-- undelivered and every refused row.
+create or replace function rebac.relayed(writes bigint[]) returns boolean
+language plpgsql stable as $$
+declare
+  t text := rebac.tenant();
+  refused text;
+begin
+  select o.error into refused from rebac.outbox o
+  where o.seq = any(writes) and o.tenant = t and o.error is not null limit 1;
+  if refused is not null then
+    raise exception 'rebac.relayed: SpiceDB refused a write' using errcode = 'RB422', detail = refused;
+  end if;
+  if exists (select 1 from unnest(writes) w
+             where w > coalesce(pg_sequence_last_value('rebac.outbox_seq_seq'), 0)
+                or exists (select 1 from rebac.outbox o where o.seq = w and o.tenant <> t)) then
+    raise exception 'rebac.relayed: an id names no write of this tenant' using errcode = 'RB422';
+  end if;
+  return not exists (select 1 from rebac.outbox o where o.seq = any(writes) and o.tenant = t and o.synced_at is null);
+end $$;
+
 -- Record a delivery: rows delivered (with the token SpiceDB wrote them at), rows SpiceDB refused on their own
 -- (quarantined: kept, with the reason, never deleted), and the refreshes the delivered rows require, all in the
 -- caller's transaction, so a delivery recorded is a refresh recorded.
