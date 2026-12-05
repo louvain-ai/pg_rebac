@@ -447,8 +447,8 @@ async fn the_daemon_end_to_end() {
         .unwrap();
     assert_eq!((d.extra_rows, d.missing_rows), (0, 0), "{d:?}");
 
-    // Heartbeat: beaten while SpiceDB answers, Watch stream or not; reads are fresh, and back-dated past 5 s they
-    // fail closed.
+    // Heartbeat: a lease, beaten while SpiceDB answers, Watch stream or not; reads are fresh, and back-dated past the
+    // lease (max_staleness_ms, a minute) they fail closed.
     watch_grace_is_per_principal(&ctx, &endpoint).await;
     let (stop_tx, stop) = tokio::sync::watch::channel(false);
     let hb = tokio::spawn(loops::heartbeat_loop(
@@ -483,9 +483,11 @@ async fn the_daemon_end_to_end() {
             .query("select * from rebac.readable_set('ana')", &[])
             .await
             .is_ok());
-        c.batch_execute("update rebac.watch_state set heartbeat_at = now() - interval '6 seconds'")
-            .await
-            .unwrap();
+        c.batch_execute(
+            "update rebac.watch_state set heartbeat_at = now() - interval '61 seconds'",
+        )
+        .await
+        .unwrap();
         let err = c
             .query("select * from rebac.readable_set('ana')", &[])
             .await
@@ -1162,6 +1164,7 @@ async fn the_daemon_end_to_end() {
     one_subject_type(&endpoint).await;
 
     one_leader(&ctx, &endpoint).await;
+    woken_by_a_commit(&ctx, &endpoint).await;
 
     the_lookup_endpoint(ctx).await;
 }
@@ -1317,6 +1320,68 @@ async fn watch_grace_is_per_principal(ctx: &Ctx, endpoint: &str) {
     stop_tx.send(true).unwrap();
     hb.await.unwrap();
     sql(ctx, "select rebac.watch_required(false)").await;
+}
+
+/// Woken by a commit, not by a timer. With every fallback an hour away, a write committed while the loops sleep is
+/// relayed, and the refresh its delivery queues is projected, within seconds: NOTIFY woke them.
+async fn woken_by_a_commit(ctx: &Ctx, endpoint: &str) {
+    let daemon = std::sync::Arc::new(
+        Ctx::connect(Config {
+            watch: false,
+            wake_fallback_ms: 3_600_000,
+            ..config("REBAC_IT_DB", endpoint, Mode::Live)
+        })
+        .await
+        .unwrap(),
+    );
+    let (stop_tx, stop) = tokio::sync::watch::channel(false);
+    let loops = [
+        tokio::spawn(rebacd::wake::listen_loop(daemon.clone(), stop.clone())),
+        tokio::spawn(loops::relay_loop(daemon.clone(), stop.clone())),
+        tokio::spawn(loops::refresh_loop(daemon.clone(), stop.clone())),
+    ];
+    let listening = || async {
+        ctx.pool
+            .get()
+            .await
+            .unwrap()
+            .query_one(
+                "select count(*) from pg_stat_activity where query like 'listen rebac_outbox%'",
+                &[],
+            )
+            .await
+            .unwrap()
+            .get::<_, i64>(0)
+            == 1
+    };
+    for _ in 0..100 {
+        if listening().await {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(listening().await, "the daemon listens");
+    // Let the passes the connection itself triggers finish, so what follows can only be woken by the commit.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    sql(
+        ctx,
+        "select rebac.heartbeat('*'); set rebac.tenant = 'acme';
+         select rebac.write('touch', 'container:acme/woken', 'member', 'user:acme/wren')",
+    )
+    .await;
+    let mut seen = vec![];
+    for _ in 0..150 {
+        seen = set_of(ctx, "acme", "wren").await;
+        if seen == ["woken"] {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(seen, ["woken"], "relayed and projected without a timer");
+    stop_tx.send(true).unwrap();
+    for l in loops {
+        l.await.unwrap();
+    }
 }
 
 /// One leader. Two daemons on one database: exactly one holds the lock; the other's Watch writes are refused by the

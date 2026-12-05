@@ -70,7 +70,7 @@ The trouble is a ranked query. LookupResources streams resource ids, with an opt
 not know your query, so it cannot return the reader's 20 nearest passages. You need the whole set before you can
 rank, or you rank first and check after, which is [over-fetching](#over-fetch-then-filter). Every read also waits on
 a network call. pg_rebac asks SpiceDB in the background and reads a local table, though it too fails closed
-(`RB503`) about 5 s after the daemon loses SpiceDB.
+(`RB503`) within a minute (`max_staleness_ms`) after the daemon loses SpiceDB.
 
 We have not measured LookupResources on a query path. The nearest figure is the sweep run: 2,000 refreshes, each a
 LookupResources returning about 1,100 containers plus writing them to Postgres, took 93 s at four at a time, on
@@ -202,8 +202,8 @@ the next query.
 ## What pg_rebac costs
 
 To be fair to every alternative above: pg_rebac needs SpiceDB and a daemon, `rebacd`, to run, and reads fail closed
-(`RB503`) about 5 s after the daemon stops or loses SpiceDB. A principal's first read is `RB404` until your application
-asks the daemon to project it. It projects one permission of one resource type. It refuses exclusion, intersection,
+(`RB503`) within a minute (`max_staleness_ms`) after the daemon stops or loses SpiceDB. A principal's first read is
+`RB404` until your application asks the daemon to project it. It projects one permission of one resource type. It refuses exclusion, intersection,
 caveats, expiring relationships and arrows more than one hop away. Grants are eventually consistent; only a revocation
 written through `rebac.write` is in force at commit, and one written straight to SpiceDB waits for Watch. And every
 number on this page is from synthetic data on one machine.

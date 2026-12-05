@@ -25,33 +25,49 @@ The SQL is installed separately, with `psql` or your migrations. No published im
 
 ## What it runs
 
+Every loop sleeps until it has work. One connection LISTENs for what `rebac.sql` notifies: `rebac_outbox` when a
+relationship write commits, `rebac_refresh` when a refresh is queued, `rebac_sweep` when a Watch gap forces the
+sweep, and `rebac_closure` when the closure is invalidated. Each (re)connection wakes every loop once, so nothing
+committed while it was down waits. Work that comes due without a commit (a retry's backoff, a dead daemon's lease, the
+next sweep) is on a timer read from SQL, and no loop sleeps longer than `wake_fallback_ms`. Over two idle minutes the
+daemon ran 47 transactions against 0.3.1's 2,873 ([`examples/idle-traffic`](https://github.com/louvain-ai/pg_rebac/tree/main/examples/idle-traffic)).
+
 - **Relay.** Delivers the outbox to SpiceDB in order, revocations first, at most `relay_per_tenant` rows per tenant
   per pass so one tenant never waits behind another. A row SpiceDB refuses is retried alone and quarantined, never
   deleted. A relation SpiceDB's schema does not have yet is deferred, not quarantined, for a 10-minute settle
   window, to survive a rolling deploy.
 - **Refresh.** Re-projects queued principals with LookupResources, at least as fresh as the write that queued them.
+  A lookup that hashes (SHA-256) to the same answer as the one the set was projected from, with nothing changed since,
+  writes no projection row and keeps the set's version: only its lookup time moves (`rebac.confirm`).
   A principal's refresh also asks which subject sets it is a member of (one LookupResources per set relation) and
   stores only what none of its grant nodes holds. A grant node is refreshed the same way, with the set itself as the
   subject; a wildcard's node is looked up as `wildcard_probe` and kept to the containers mirrored as granted to the
   wildcard.
-- **Sweep.** Every `sweep_interval_ms` (15 minutes) re-projects principals and grant nodes at low priority and
-  re-sends each recent revocation once, after `sweep_settle_ms` (5 minutes).
-- **Heartbeat.** Beats every `heartbeat_ms` while both SpiceDB and Postgres answer. See
-  [the two bounds](/docs/concepts/consistency/#two-bounds-liveness-and-freshness). A beat is liveness, not
-  freshness.
+- **Sweep.** Every `sweep_interval_ms` (a day) re-projects principals and grant nodes at low priority and
+  re-sends each recent revocation once, after `sweep_settle_ms` (5 minutes). It is the backstop: revocations through
+  `rebac.write` are in force at commit, Watch applies the rest as they are delivered, and grants refresh whom they
+  name. A principal whose lookup is unchanged costs one small update.
+- **Heartbeat.** A lease. The daemon asks SpiceDB every `heartbeat_ms`, and writes a beat to Postgres every third
+  of `max_staleness_ms` (a minute, so every 20 seconds) while both answer; each beat keeps reads open for
+  `max_staleness_ms`. See [the two bounds](/docs/concepts/consistency/#two-bounds-liveness-and-freshness). A beat is
+  liveness, not freshness.
 - **Watch.** Applies SpiceDB's Watch stream: a revocation made outside `rebac.write` is
   narrowed in one transaction with the stream's position, under the same lock order as a commit, and everyone it
   affects is refreshed fully consistent; a grant queues a refresh. While the stream is down or a message cannot be
   applied, a principal still reads while its own lookup, or the last time the stream was current, is within
   `watch_grace_ms` (5 s, in `rebac.config`); the rest are `RB503` until the stream is back or `POST /lookup`
-  re-projects them. The heartbeat is liveness only and does not wait on the stream.
+  re-projects them. The heartbeat is liveness only and does not wait on the stream. A caught-up stream holds a lease
+  on its currency, renewed with the heartbeat's cadence and ended the moment the stream stops being current; a daemon
+  that dies without ending it leaves it standing at most `max_staleness_ms`. An idle store's checkpoints are stored
+  with the next renewal, not one transaction each.
   A schema change on the stream starts a closure re-check at once, and the stream reopens.
   A reopened stream replays what happened while it was down, and reads stay closed until the whole replay is applied:
   the daemon reads SpiceDB's head revision when the stream opens (a fully consistent check, read-only) and counts the
   stream current only once its position reaches that revision. `watch_marker = true` waits for a marker
   relationship it touches instead, for a datastore whose revisions it cannot compare.
-- **Closure.** Re-reads the live schema every `closure_check_ms` (10 seconds), and at once on Watch's notice, so a
-  schema change is caught with `watch = false` too. See [schema changes while running](#schema-changes-while-running).
+- **Closure.** Re-reads the live schema from SpiceDB every `closure_check_ms` (10 seconds), and at once on Watch's
+  notice or on `rebac_closure`, so a schema change is caught with `watch = false` too. Postgres is asked only when the
+  text changed or something woke it. See [schema changes while running](#schema-changes-while-running).
 - **HTTP.** `POST /lookup`, `GET /healthz`, `GET /status` and `GET /metrics` (Prometheus) on `listen`.
 
 ## Configuration
@@ -76,17 +92,18 @@ watch             = true
 | `spicedb_insecure` | false | Allow a plaintext `http://` endpoint at a public address |
 | `deadline_ms` | 5000 | Deadline of a SpiceDB call |
 | `read_deadline_ms` | 3000 | Deadline of a lazy lookup from `POST /lookup` |
-| `heartbeat_ms` | 1000 | How often the heartbeat is written, the leader checks its lock, and a current Watch stream says so |
+| `heartbeat_ms` | 1000 | How often the daemon checks that SpiceDB answers and the leader looks at its lock connection; Postgres is written every third of `max_staleness_ms` |
 | `relay_batch` | 200 | Rows per relay pass |
 | `relay_per_tenant` | 50 | Rows per tenant per pass |
 | `relay_window` | 5000 | The oldest rows of each tenant one pass considers, so a flood in one tenant costs the others nothing |
-| `relay_idle_ms` | 200 | Wait between relay passes when the outbox is empty (failures back off from it, to 10 s) |
+| `relay_idle_ms` | 200 | The first wait after a failed relay pass, doubled per failure to 10 s; an idle relay waits for `rebac_outbox` |
 | `relay_lock_timeout_ms` | 15000 | `lock_timeout` of a relay pass's transaction |
 | `relay_statement_timeout_ms` | 60000 | `statement_timeout` of a relay pass's transaction, and the bound on all its SpiceDB calls together; the transaction's `idle_in_transaction_session_timeout` is this plus `deadline_ms` and 1 s |
 | `refresh_concurrency` | 4 | Principals refreshed at once |
 | `refresh_lease_ms` | 60000 | How long a claimed refresh is held before another daemon may take it |
-| `refresh_idle_ms` | 250 | Wait between refresh passes when both queues are empty |
-| `sweep_interval_ms` | 900000 | How often the sweep re-projects everyone and re-sends recent revocations once |
+| `refresh_idle_ms` | 250 | The wait after a failed refresh pass; an idle worker waits for `rebac_refresh` or the next row's due time |
+| `wake_fallback_ms` | 600000 | The longest any loop sleeps without being woken |
+| `sweep_interval_ms` | 86400000 | How often the sweep re-projects everyone and re-sends recent revocations once; the daemon refuses to start unless it is below `max_projection_age_ms` |
 | `sweep_settle_ms` | 300000 | How old a delivered revocation must be before the sweep re-sends it |
 | `closure_check_ms` | 10000 | How often the live schema is re-read for a closure change |
 | `watch_resume_max_age_ms` | 3600000 | The oldest Watch position resumed from; older restarts from head with a gap |
@@ -104,8 +121,8 @@ disagree:
 | `subject_type` | `user` (a comma-separated list, the first the default: with `user,key`, a principal `alice` reads as `user:<tenant>/alice` and `key:01K` as `key:<tenant>/01K`; every listed type must be defined in the SpiceDB schema, or rebacd refuses to start) |
 | `tenant_separator` | `/` (object ids are `<tenant>/<id>`; empty when ids carry no prefix; a tenant name may not contain it, `RB422`) |
 | `implicit_subject` | `true` |
-| `max_staleness_ms` | 5000 (liveness: the daemon's heartbeat) |
-| `max_projection_age_ms` | 3600000 (freshness: each set's last lookup; keep it above `sweep_interval_ms`) |
+| `max_staleness_ms` | 60000 (liveness: how long a heartbeat, or a lease on Watch currency, vouches for the daemon; renewed every third of it) |
+| `max_projection_age_ms` | 93600000 (freshness: each set's last lookup; keep it above `sweep_interval_ms` plus a sweep's drain) |
 | `empty_ttl_ms` | 60000 |
 | `max_containers_per_principal` | 100000 (a principal's own rows; what it reads through grant nodes is not counted) |
 | `max_containers_per_node` | 1000000 (a grant node's rows; over it the node is unavailable and its members read `RB503`) |
@@ -129,8 +146,9 @@ runs in a transaction that first calls `rebac.assert_leader` with the lock conne
 (`RB503`) unless that backend still holds the lock. A shadow daemon takes `(1919050596, 2)`, so it never displaces the
 live leader.
 
-The lock needs a real session. Point `DATABASE_URL` at Postgres itself, or at a pooler in session mode: through a
-pooler in transaction mode, a session-level advisory lock belongs to whichever server connection ran it.
+The lock, and the LISTEN connection that wakes the loops, need a real session. Point `DATABASE_URL` at Postgres
+itself, or at a pooler in session mode: through a pooler in transaction mode, a session-level advisory lock belongs to
+whichever server connection ran it, and a LISTEN is lost between transactions.
 
 ## Shadow and live
 

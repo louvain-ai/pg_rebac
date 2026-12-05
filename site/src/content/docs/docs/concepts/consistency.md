@@ -79,11 +79,13 @@ pending in the outbox. So a lookup that began before a revocation cannot write t
 
 Both fail a read closed with `RB503`. They answer different questions.
 
-**Liveness** (`max_staleness_ms`, 5,000 by default). The daemon heartbeats only while it can reach both SpiceDB and
-Postgres. Once the newest beat is older than the bound, every read fails closed. A beat proves the daemon is up. It
-does not prove that any set is current.
+**Liveness** (`max_staleness_ms`, 60,000 by default). A heartbeat is a lease: the daemon writes one every third of
+the bound, only while it can reach both SpiceDB and Postgres, and once the newest beat is older than the bound, every
+read fails closed. A beat proves the daemon is up. It does not prove that any set is current. A longer lease means
+fewer writes (three a minute, against one a second before 0.4) and a longer wait before a dead daemon fails reads
+closed; revocations through `rebac.write` never wait on it.
 
-**Freshness** (`max_projection_age_ms`, one hour by default). Each principal's set carries `looked_up_at`, the
+**Freshness** (`max_projection_age_ms`, 26 hours by default). Each principal's set carries `looked_up_at`, the
 database's clock just before its SpiceDB lookup began. A set older than the bound, or with no lookup time at all, is
 not read.
 
@@ -94,13 +96,14 @@ not read.
 
 Freshness bounds what reaches SpiceDB without `rebac.write` (another service, or the `zed` CLI) when Watch is not
 applying it (`watch = false`). Those changes are then picked up only by a re-projection, and the
-sweep re-projects everyone every `sweep_interval_ms` (15 minutes). Keep the bound above the sweep interval plus the
-time a sweep takes to drain. With Watch on, G10 bounds them instead.
+sweep re-projects everyone every `sweep_interval_ms` (a day). Keep the bound above the sweep interval plus the
+time a sweep takes to drain; the daemon refuses to start with a sweep interval at or above it. With Watch on, G10
+bounds them instead. With `watch = false`, shorten the sweep to the bound you need for such changes.
 
 `rebac.freshness()` reports, per tenant, the oldest lookup among its principals. That is the time through which the
 whole tenant reflects SpiceDB, which is in effect the last sweep's completion. `rebac.status()` reports relay lag and
-the Watch stream's age beside it. Neither feeds the freshness bound: a slow relay only delays grants. A Watch stream
-that is down stops the heartbeat, so it fails reads closed through the liveness bound.
+the Watch stream's age beside it. Neither feeds the freshness bound: a slow relay only delays grants, and a Watch
+stream that is down fails reads closed per principal, after `watch_grace_ms` (G10).
 
 Set either bound to `0` to turn it off, for a deployment that projects from a static source. Rows written before
 an upgrade have no lookup time, and read as `RB503` until the sweep re-projects them.
@@ -117,7 +120,7 @@ an upgrade have no lookup time, and read as `RB503` until the sweep re-projects 
 | G6 | An unknown principal, a missing tenant, a daemon that is not live, a set too old or of unknown age, an unavailable lookup and an over-cap set each raise. None is an empty set, or a wider one. |
 | G7 | A set is read only while the SpiceDB lookup behind it began within `max_projection_age_ms`. Liveness is a separate bound. |
 | G8 | A change to what grants view in the live schema fails every read closed until every tenant is rebuilt under the new closure, and each principal looked up before it until it is re-projected. Noticed within `closure_check_ms` (10 s). |
-| G10 | A revocation made directly in SpiceDB leaves the projection within Watch's delivery plus one transaction (26 to 50 ms in one integration test, SpiceDB in memory on the same host), or reads fail closed per principal: with the stream down or a message unapplied, a principal is `RB503` once both its own lookup and the last time the stream was current are older than `watch_grace_ms` (5 s), a reconnected stream counts as current only once it reaches the head revision read when it opened, and an unresumable position fails the principals looked up before it until re-projected. |
+| G10 | A revocation made directly in SpiceDB leaves the projection within Watch's delivery plus one transaction (26 to 50 ms in one integration test, SpiceDB in memory on the same host), or reads fail closed per principal: with the stream down or a message unapplied, a principal is `RB503` once both its own lookup and the last time the stream was current are older than `watch_grace_ms` (5 s), a reconnected stream counts as current only once it reaches the head revision read when it opened, and an unresumable position fails the principals looked up before it until re-projected. A daemon ends its lease on currency when the stream drops; one that dies without doing so leaves it standing at most `max_staleness_ms`. |
 
 ## Not guaranteed
 

@@ -31,58 +31,66 @@ pub fn lock_key(ctx: &Ctx) -> i32 {
     }
 }
 
-/// Hold the leader lock while this daemon runs: try every `leader_retry_ms`, check the held connection every
-/// `heartbeat_ms`, and give leadership up (pid 0) the moment the connection fails.
+/// The lock connection, and the task that drives it: the task ends the moment the connection does.
+struct Held {
+    _client: tokio_postgres::Client,
+    connection: tokio::task::JoinHandle<()>,
+}
+
+/// Hold the leader lock while this daemon runs: try every `leader_retry_ms`, and give leadership up (pid 0) the moment
+/// the lock connection ends. Watching it costs Postgres nothing: the connection's own task ends when the server closes
+/// it or TCP keepalives give up on the network (about 25 s), and the loop only looks at that task every
+/// `heartbeat_ms`. Noticing late costs nothing in safety either: every Watch write is fenced by `rebac.assert_leader`.
 pub async fn leader_loop(ctx: std::sync::Arc<Ctx>, mut stop: watch::Receiver<bool>) {
-    let check = Duration::from_millis(ctx.config.heartbeat_ms.max(100));
     let retry = Duration::from_millis(ctx.config.leader_retry_ms.max(100));
-    let mut held: Option<tokio_postgres::Client> = None;
+    let check = Duration::from_millis(ctx.config.heartbeat_ms.max(100));
+    let mut held: Option<Held> = None;
     while !*stop.borrow() {
         match &held {
             None => match try_acquire(&ctx).await {
-                Ok(Some((client, pid))) => {
+                Ok(Some((lock, pid))) => {
                     ctx.leader_pid.store(pid, Ordering::SeqCst);
                     tracing::info!(
                         pid,
                         "leader: this daemon runs Watch, the closure check and the sweep"
                     );
-                    held = Some(client);
+                    held = Some(lock);
                 }
                 Ok(None) => {}
                 Err(e) => {
                     tracing::warn!(error = %crate::logs::kind_of(&e), "leader: could not try the lock");
                 }
             },
-            Some(c) => {
-                let ok = tokio::time::timeout(check * 3, c.simple_query("select 1"))
-                    .await
-                    .map(|r| r.is_ok())
-                    .unwrap_or(false);
-                if !ok {
-                    ctx.leader_pid.store(0, Ordering::SeqCst);
-                    ctx.watch_current.store(false, Ordering::SeqCst);
-                    tracing::warn!(
-                        "leader: lost the lock connection; another daemon may take over"
-                    );
-                    held = None;
-                }
+            Some(lock) if lock.connection.is_finished() => {
+                ctx.leader_pid.store(0, Ordering::SeqCst);
+                ctx.watch_current.store(false, Ordering::SeqCst);
+                tracing::warn!("leader: lost the lock connection; another daemon may take over");
+                held = None;
             }
+            Some(_) => {}
         }
         let wait = if held.is_some() { check } else { retry };
         tokio::select! { () = tokio::time::sleep(wait) => {}, _ = stop.changed() => {} }
     }
     // Stopping: the lock goes with the connection, so the next daemon takes over at once.
     ctx.leader_pid.store(0, Ordering::SeqCst);
-    drop(held);
+    if let Some(lock) = held {
+        lock.connection.abort();
+    }
 }
 
-async fn try_acquire(ctx: &Ctx) -> anyhow::Result<Option<(tokio_postgres::Client, i32)>> {
-    let (pg, tls) = crate::tls::configure(&ctx.config.database_url()?)?;
+async fn try_acquire(ctx: &Ctx) -> anyhow::Result<Option<(Held, i32)>> {
+    let (mut pg, tls) = crate::tls::configure(&ctx.config.database_url()?)?;
+    // Both ends give up on a silent peer after about 25 s: the server releases the lock of a dead host, and this
+    // daemon learns that its connection, and so its leadership, is gone.
+    pg.keepalives(true)
+        .keepalives_idle(Duration::from_secs(10))
+        .keepalives_interval(Duration::from_secs(5))
+        .keepalives_retries(3);
     let (client, conn) = pg.connect(tls).await?;
-    tokio::spawn(async move {
+    let connection = tokio::spawn(async move {
         let _ = conn.await;
     });
-    // A dead host must not hold the lock for hours: the server gives up on the session after ~25 s of silence.
     client
         .batch_execute(
             "set tcp_keepalives_idle = 10; set tcp_keepalives_interval = 5; set tcp_keepalives_count = 3",
@@ -95,8 +103,13 @@ async fn try_acquire(ctx: &Ctx) -> anyhow::Result<Option<(tokio_postgres::Client
         )
         .await?;
     if row.get::<_, bool>(0) {
-        Ok(Some((client, row.get(1))))
+        let lock = Held {
+            _client: client,
+            connection,
+        };
+        Ok(Some((lock, row.get(1))))
     } else {
+        connection.abort();
         Ok(None)
     }
 }

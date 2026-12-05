@@ -159,8 +159,8 @@ transaction pooler that lock belongs to whichever server connection took it.
 ## A first readable set
 
 In a deployment, the `rebacd` daemon fills the projection from SpiceDB and heartbeats. Reads fail closed when the
-heartbeat is older than `max_staleness_ms` (5,000 by default), and when a principal's set was looked up longer ago
-than `max_projection_age_ms` (one hour). To try the SQL on its own, turn both bounds off and project a principal by
+heartbeat is older than `max_staleness_ms` (60,000 by default), and when a principal's set was looked up longer ago
+than `max_projection_age_ms` (26 hours). To try the SQL on its own, turn both bounds off and project a principal by
 hand with `rebac.project`, the same entry point the daemon uses:
 
 ```sql

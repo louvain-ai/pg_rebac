@@ -94,7 +94,7 @@
    - None of these is an empty set, or a wider one.
 
 7. **G7, freshness.** A principal's set is read only while the SpiceDB lookup behind it began within
-   `max_projection_age_ms` (one hour by default) of the read; a set with no lookup time is never read. With grant
+   `max_projection_age_ms` (26 hours by default) of the read; a set with no lookup time is never read. With grant
    nodes, the lookup behind a set is the oldest of the principal's own and those of its nodes. The Watch gap, the
    Watch grace and the closure's last change are checked against that same oldest lookup. The lookup time
    is taken from the database's clock just before SpiceDB is asked. A lookup made `fully_consistent` reflects every
@@ -104,13 +104,14 @@
 
    With `watch = false`, G7 is the bound for what reaches SpiceDB WITHOUT `rebac.write` (another service, the `zed`
    CLI): those changes are picked up only by a re-projection, and the daemon's sweep re-projects everyone every
-   `sweep_interval_ms` (15 minutes by default), so keep the bound above the sweep interval plus the time a sweep takes
-   to drain. With Watch on (the default), G10 bounds them instead. Revocations through `rebac.write` never wait on
-   either (G2).
+   `sweep_interval_ms` (a day by default), so keep the bound above the sweep interval plus the time a sweep takes
+   to drain; the daemon refuses to start with a sweep interval at or above it. With Watch on (the default), G10 bounds
+   them instead. Revocations through `rebac.write` never wait on either (G2).
 
-   **Liveness is separate.** `max_staleness_ms` (5 s) fails reads closed when the daemon has not heartbeated. A beat
-   proves only that the daemon is running and can reach SpiceDB and Postgres. It says nothing about how current any
-   set is.
+   **Liveness is separate.** `max_staleness_ms` (a minute) fails reads closed when the daemon has not heartbeated. A
+   beat is a lease: the daemon renews it every third of the bound, only while it can reach SpiceDB and Postgres, so a
+   daemon that dies or is cut off fails reads closed within the bound. A beat proves only that the daemon is running.
+   It says nothing about how current any set is.
 
    **On upgrade**, rows written before `looked_up_at` existed have no lookup time. They read as `RB503` until the sweep
    re-projects them (or `POST /lookup` re-projects one). `rebac.status()` counts them as `unfresh_principals`.
@@ -154,7 +155,12 @@
     - **The stream is down, or a message cannot be applied** (a lock not taken within `narrow_lock_timeout_ms`): the
       stream is not current, and reads are judged per principal (`rebac.watch_ok`, called by `rebac.checked`). A
       set is exact as of the later of its own lookup and the last time the stream was current (`current_at`, moved
-      only by a caught-up stream, and dated to when the head was read). It is read while that is within
+      only by a caught-up stream, and dated to when the head was read). While caught up, the leader holds a lease on
+      currency (`current_until`), renewed every third of `max_staleness_ms` and ended (`rebac.watch_lost`, which
+      dates `current_at` to that moment) as soon as the stream stops being current; while the lease runs, every set
+      reads. A leader that dies without ending it leaves it standing at most `max_staleness_ms`, after which the
+      grace applies as usual: that is the bound for a dead daemon, where a beat every second made it the grace. A set
+      is otherwise read while that is within
       `watch_grace_ms` (5 s; 0 turns the check off), and is `RB503` (`rebac_watch`) after. So the principals looked
       up since the stream was last current keep reading, everyone else fails closed after the grace, and
       `POST /lookup` (fully consistent) re-projects any one at once. A refresh looked up `at_least_as_fresh` may be
@@ -250,8 +256,12 @@
   `readable_by` remains, as a per-row check.
 - **The principal's check is a pseudo-constant qual.** It is evaluated once, in a gating filter. The principal is
   compared as the caller's own value, so the planner sees its statistics.
-- **Liveness fails closed by default** (5 s), and so does freshness (one hour): an answer the daemon cannot vouch for
-  is an error, never a quietly older set. Revocations through the outbox never wait on either.
+- **Liveness fails closed by default** (a minute), and so does freshness (26 hours): an answer the daemon cannot vouch
+  for is an error, never a quietly older set. Revocations through the outbox never wait on either.
+- **The daemon waits for change, not for a timer.** It LISTENs for the outbox, the refresh queues, a forced sweep
+  and the closure, and holds its liveness and Watch currency as leases, so an idle deployment leaves Postgres idle
+  but for a beat every third of `max_staleness_ms`. The cost is the dead-daemon bound: a minute, not 5 s. A daemon
+  that is alive but cut off still stops renewing at once, and one whose Watch stream drops ends its lease at once.
 - **Consistency is `at_least_as_fresh`** by default, so a refresh costs SpiceDB a cached read where it can;
   `fully_consistent` is a setting, and closes G3's window.
 - **Subject sets one level deep are supported**, because group grants are the common shape of company permissions.

@@ -55,6 +55,9 @@ impl From<anyhow::Error> for ProjectError {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Projected {
     pub containers: i32,
+    /// SpiceDB answered as it did when the set was last projected, and nothing changed it since: only the lookup's
+    /// time moved (`rebac.confirm`).
+    pub unchanged: bool,
     /// Subjects SpiceDB refused to parse: each contributes nothing (fail closed for that identity).
     pub rejected: usize,
     /// Ids SpiceDB returned under another tenant's prefix: dropped.
@@ -248,25 +251,42 @@ pub async fn refresh_one(
         .await?
         .map(|n| n.into_iter().filter(|x| !left.contains(x)).collect());
     let containers: Vec<String> = found.into_iter().filter(|c| !pending.contains(c)).collect();
+    let digest = lookup_digest(&containers, nodes.as_deref());
     let target = match ctx.config.mode {
         Mode::Live => "live",
         Mode::Shadow => "shadow",
     };
-    stats.containers = tx
-        .query_one(
-            "select rebac.project($1, $2, $3, $4, $5, $6, $7)",
-            &[
-                &tenant,
-                &principal,
-                &containers,
-                &token,
-                &target,
-                &looked_up_at,
-                &nodes,
-            ],
+    let confirmed: Option<i32> = if ctx.config.mode == Mode::Live {
+        tx.query_one(
+            "select rebac.confirm($1, $2, $3, $4, $5)",
+            &[&tenant, &principal, &digest, &token, &looked_up_at],
         )
         .await?
-        .get(0);
+        .get(0)
+    } else {
+        None
+    };
+    if let Some(n) = confirmed {
+        stats.containers = n;
+        stats.unchanged = true;
+    } else {
+        stats.containers = tx
+            .query_one(
+                "select rebac.project($1, $2, $3, $4, $5, $6, $7, $8)",
+                &[
+                    &tenant,
+                    &principal,
+                    &containers,
+                    &token,
+                    &target,
+                    &looked_up_at,
+                    &nodes,
+                    &digest,
+                ],
+            )
+            .await?
+            .get(0);
+    }
     tx.commit().await?;
     if stats.rejected > 0 || stats.foreign > 0 {
         tracing::warn!(
@@ -276,4 +296,69 @@ pub async fn refresh_one(
         );
     }
     Ok(stats)
+}
+
+/// The SHA-256 of one lookup: its containers and, when grant nodes are on, its memberships, both in order. Each id is
+/// length-prefixed, so no two lookups encode alike. `rebac.confirm` skips a projection only when this matches the
+/// digest stored by the last one, so it is a cryptographic hash, never a checksum.
+#[must_use]
+pub fn lookup_digest(containers: &[String], nodes: Option<&[String]>) -> Vec<u8> {
+    fn list(hash: &mut ring::digest::Context, ids: &[String]) {
+        hash.update(&(ids.len() as u64).to_be_bytes());
+        for id in ids {
+            hash.update(&(id.len() as u64).to_be_bytes());
+            hash.update(id.as_bytes());
+        }
+    }
+    let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
+    list(&mut hash, containers);
+    if let Some(nodes) = nodes {
+        hash.update(b"nodes");
+        list(&mut hash, nodes);
+    }
+    hash.finish().as_ref().to_vec()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::lookup_digest;
+
+    fn ids(xs: &[&str]) -> Vec<String> {
+        xs.iter().map(|x| (*x).to_string()).collect()
+    }
+
+    #[test]
+    fn a_lookup_digest_tells_apart_what_a_projection_would() {
+        let base = lookup_digest(&ids(&["a", "b"]), Some(&ids(&["#group:eng#member"])));
+        assert_eq!(base.len(), 32);
+        assert_eq!(
+            base,
+            lookup_digest(&ids(&["a", "b"]), Some(&ids(&["#group:eng#member"])))
+        );
+        assert_ne!(
+            base,
+            lookup_digest(&ids(&["a"]), Some(&ids(&["#group:eng#member"]))),
+            "a container fewer"
+        );
+        assert_ne!(
+            base,
+            lookup_digest(&ids(&["a", "b"]), Some(&[])),
+            "a membership fewer"
+        );
+        assert_ne!(
+            base,
+            lookup_digest(&ids(&["a", "b"]), None),
+            "memberships not looked up"
+        );
+        assert_ne!(
+            lookup_digest(&ids(&["ab"]), None),
+            lookup_digest(&ids(&["a", "b"]), None),
+            "ids are delimited"
+        );
+        assert_ne!(
+            lookup_digest(&ids(&["a"]), Some(&ids(&["b"]))),
+            lookup_digest(&ids(&["a", "b"]), Some(&[])),
+            "containers and memberships are delimited"
+        );
+    }
 }

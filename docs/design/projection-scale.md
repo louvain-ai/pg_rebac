@@ -172,8 +172,8 @@ written to SpiceDB (67,897 relationships), backfilled, then one full sweep worke
 
 A sweep is bound by SpiceDB answering each principal's LookupResources, and grant nodes do not change that: each
 principal's lookup still returns its whole set, and the membership lookups and the node lookups are added. At 21 a
-second on this machine, a sweep of 100,000 principals takes about 80 minutes, against the 15-minute default interval
-(the design's estimate: each lookup within 36 ms). The backfill is faster because a principal writes 30 rows rather
+second on this machine, a sweep of 100,000 principals takes about 80 minutes, against 0.3's 15-minute default interval
+(the design's estimate: each lookup within 36 ms; the sweep is daily from 0.4). The backfill is faster because a principal writes 30 rows rather
 than 1,125. Revocations do not wait on the sweep (G2 at commit, G10 from Watch), so at this scale raise
 `sweep_interval_ms`, and `max_projection_age_ms` above it, to what SpiceDB can serve.
 

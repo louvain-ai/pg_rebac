@@ -42,11 +42,12 @@ insert into rebac.config (key, value) values
   ('tenant_separator', '/'),
   -- A principal also reads as '<its subject type>:<tenant><sep><its id>' (rebac.implicit_subject).
   ('implicit_subject', 'true'),
-  -- Liveness: reads fail closed (RB503) when the daemon's heartbeat is older; 0 turns it off.
-  ('max_staleness_ms', '5000'),
+  -- Liveness, as a lease: a heartbeat vouches for the daemon this long, and reads fail closed (RB503) once the newest
+  -- has run out. The daemon renews it every third of this. 0 turns it off.
+  ('max_staleness_ms', '60000'),
   -- Freshness: a principal whose last SpiceDB lookup began longer ago, or never (unknown), fails closed (RB503); 0
-  -- turns it off. Keep it above the daemon's sweep interval.
-  ('max_projection_age_ms', '3600000'),
+  -- turns it off. Keep it above the daemon's sweep interval (a day) plus the time a sweep takes to drain.
+  ('max_projection_age_ms', '93600000'),
   -- How long "can read nothing" is believed.
   ('empty_ttl_ms', '60000'),
   -- Over these, a set is unavailable (RB503), never truncated: a principal's own rows, and a grant node's.
@@ -113,6 +114,11 @@ create table if not exists rebac.principal_state (
   -- reflected in it (narrowing since only removes). NULL is unknown, and reads fail closed on it
   -- (max_projection_age_ms).
   looked_up_at timestamptz,
+  -- The SHA-256 the daemon computed over the lookup this set was projected from, and rebac.holders_state just after.
+  -- A later lookup with the same digest, while the holders' state still matches, changes nothing: rebac.confirm only
+  -- moves the lookup time. Anything that changes the set since (narrowing, a node's refresh) moves a version.
+  digest         bytea,
+  digest_holders text,
   primary key (tenant, principal)
 );
 
@@ -244,6 +250,7 @@ create table if not exists rebac.watch_state (
   watched_at     timestamptz,
   gap_at         timestamptz,   -- THE WATCH GAP, below
   current_at     timestamptz,   -- WATCH CURRENCY, below
+  current_until  timestamptz,   -- the lease on it, below
   watch_required boolean not null default false
 );
 -- The Watch gap. When the daemon cannot resume Watch from the position it applied through (none stored, a position
@@ -257,6 +264,9 @@ create table if not exists rebac.watch_state (
 -- never a replayed message. `watch_required` is set by a live daemon with Watch on. While it is true, a principal is
 -- read only if Watch was current, or its own lookup began, within `watch_grace_ms` (rebac.watch_ok): when the stream
 -- drops, a principal looked up since is still exact, and everyone else fails closed only after the grace.
+-- `current_until` is a lease on currency, so a caught-up stream need not write every second: the daemon renews it every
+-- third of `max_staleness_ms` and ends it (rebac.watch_lost) the moment the stream stops being current. Until it runs
+-- out the stream counts as current; a daemon that dies without ending it leaves it standing at most that long.
 
 -- Functions the application registers to run inside a narrowing transaction: fn(tenant text, containers text[]).
 create table if not exists rebac.narrow_hook (
@@ -279,6 +289,9 @@ alter table rebac.outbox add column if not exists narrowed text[];              
 alter table rebac.outbox add column if not exists narrowed_containers text[];                          -- 0.3.0
 alter table rebac.watch_state add column if not exists current_at timestamptz;                         -- 0.3.0
 alter table rebac.watch_state add column if not exists watch_required boolean not null default false;  -- 0.3.0
+alter table rebac.watch_state add column if not exists current_until timestamptz;                      -- 0.4.0
+alter table rebac.principal_state add column if not exists digest bytea;                               -- 0.4.0
+alter table rebac.principal_state add column if not exists digest_holders text;                       -- 0.4.0
 
 -- -------------------------------------------------------------------------------------------------------------------
 -- Identity helpers.
@@ -621,6 +634,15 @@ language sql stable as $$
   where tenant = rebac.tenant() and principal = any((select rebac.holders_of(rebac.tenant(), p))::text[])
 $$;
 
+-- Every holder of a principal with its version, spelt out: equal exactly when none of their rows or memberships has
+-- changed. rebac.confirm compares it, so it is the counters themselves and not a hash of them.
+create or replace function rebac.holders_state(t text, p text) returns text
+language sql stable as $$
+  select string_agg(principal || '=' || version, ',' order by principal collate "C")
+  from rebac.principal_state
+  where tenant = t and principal = any((select rebac.holders_of(t, p))::text[])
+$$;
+
 -- The grant nodes a principal reads through that a read would refuse soon or now (unknown age, older than half the
 -- freshness bound, from before the Watch gap or the closure's last change, or unavailable): `POST /lookup`
 -- re-projects them with the principal.
@@ -871,10 +893,13 @@ $$;
 -- under its own cap. For a principal, `nodes` is the subject-set nodes SpiceDB says it is a member of, from the same
 -- lookup: they replace its memberships (minus pending membership revocations), and its own rows keep only what no node
 -- it reads through already holds. That subtraction only saves space; a container held both ways is still read once.
+-- `input_digest` is the daemon's SHA-256 of the lookup (`containers` and `nodes`), kept for rebac.confirm.
 drop function if exists rebac.project(text, text, text[], text, text);
 drop function if exists rebac.project(text, text, text[], text, text, timestamptz);
+drop function if exists rebac.project(text, text, text[], text, text, timestamptz, text[]);
 create or replace function rebac.project(t text, p text, containers text[], token text, target text default 'live',
-                                         looked_up_at timestamptz default now(), nodes text[] default null)
+                                         looked_up_at timestamptz default now(), nodes text[] default null,
+                                         input_digest bytea default null)
 returns integer
 language plpgsql volatile as $$
 declare
@@ -983,6 +1008,31 @@ begin
       perform rebac.enqueue_refresh(t, m.principal, 1::smallint, token)
       from rebac.node_member m where m.tenant = t and m.node = p;
     end if;
+  end if;
+  update rebac.principal_state s set digest = input_digest, digest_holders = rebac.holders_state(t, p)
+  where s.tenant = t and s.principal = p;
+  return n;
+end $$;
+
+-- The daemon's lookup for a principal came back with the digest its set was projected from, so projecting it again
+-- would write nothing. Unless something has changed the set since (any narrowing, or a refresh of one of its nodes,
+-- moves a holder's version), only the lookup's time and token move: no row of rebac.readable is touched and the
+-- version stays, so caches keyed on it stay warm. Returns the principal's row count, or NULL when the caller must
+-- project. Called under the principal's lock, like rebac.project.
+create or replace function rebac.confirm(t text, p text, input_digest bytea, token text, looked_up_at timestamptz)
+returns integer
+language plpgsql volatile as $$
+declare n integer;
+begin
+  update rebac.principal_state s
+  set zedtoken = token, projected_at = now(), looked_up_at = confirm.looked_up_at
+  where s.tenant = t and s.principal = p and s.state = 'projected'
+    and s.digest = input_digest and s.digest_holders = rebac.holders_state(t, p)
+  returning s.n_containers into n;
+  if n = 0 then
+    -- "Nothing" is believed for empty_ttl_ms from the lookup that said so: this one.
+    insert into rebac.readable_empty (tenant, principal, checked_at) values (t, p, now())
+    on conflict (tenant, principal) do update set checked_at = now();
   end if;
   return n;
 end $$;
@@ -1597,6 +1647,42 @@ create table if not exists rebac.sweep_claim (
   last_at timestamptz not null
 );
 
+-- Wake the daemon's refresh workers when work is queued: a row inserted, or an existing row enqueued again (its
+-- generation moves). A claim, a completion or a failure moves no generation, so the workers never wake themselves.
+create or replace function rebac.notify_refresh() returns trigger
+language plpgsql as $$
+begin
+  if tg_op = 'INSERT' then
+    if exists (select 1 from new_rows) then perform pg_notify('rebac_refresh', ''); end if;
+  elsif (select coalesce(sum(generation), 0) from new_rows) > (select coalesce(sum(generation), 0) from old_rows) then
+    perform pg_notify('rebac_refresh', '');
+  end if;
+  return null;
+end $$;
+drop trigger if exists rebac_refresh_queued on rebac.refresh;
+create trigger rebac_refresh_queued after insert on rebac.refresh
+  referencing new table as new_rows for each statement execute function rebac.notify_refresh();
+drop trigger if exists rebac_refresh_requeued on rebac.refresh;
+create trigger rebac_refresh_requeued after update on rebac.refresh
+  referencing new table as new_rows old table as old_rows for each statement execute function rebac.notify_refresh();
+drop trigger if exists rebac_refresh_resource_queued on rebac.refresh_resource;
+create trigger rebac_refresh_resource_queued after insert on rebac.refresh_resource
+  referencing new table as new_rows for each statement execute function rebac.notify_refresh();
+drop trigger if exists rebac_refresh_resource_requeued on rebac.refresh_resource;
+create trigger rebac_refresh_resource_requeued after update on rebac.refresh_resource
+  referencing new table as new_rows old table as old_rows for each statement execute function rebac.notify_refresh();
+
+-- How long until either refresh queue has a row a worker could claim, in ms (0: now), or NULL when both are empty. A
+-- row leased to a daemon that died is claimable when its lease runs out.
+create or replace function rebac.refresh_due_ms() returns bigint
+language sql stable as $$
+  select greatest(0, ceil(extract(epoch from (min(at) - now())) * 1000))::bigint from (
+    select greatest(due_at, leased_until) as at from rebac.refresh
+    union all
+    select greatest(due_at, leased_until) from rebac.refresh_resource) q
+  having count(*) > 0
+$$;
+
 create or replace function rebac.enqueue_refresh(t text, p text, pri smallint, token text) returns void
 language sql volatile as $$
   insert into rebac.refresh (tenant, principal, priority, zedtoken, due_at, generation)
@@ -1888,11 +1974,22 @@ begin
   return query select r, p;
 end $$;
 
--- Liveness: the daemon beats this while it can reach SpiceDB and Postgres; reads fail closed when it stops.
-create or replace function rebac.heartbeat(sc text default '*') returns void
+-- How long until the sweep is due, in ms (0: now). The leader sleeps until then, or until rebac_sweep is notified.
+create or replace function rebac.sweep_due_ms(interval_ms bigint) returns bigint
+language sql stable as $$
+  select coalesce((select greatest(0, ceil(extract(epoch from (last_at - now())) * 1000) + interval_ms)::bigint
+                   from rebac.sweep_claim), 0)
+$$;
+
+-- Liveness, as a lease: the daemon beats this while it can reach SpiceDB and Postgres, and each beat keeps reads open
+-- for max_staleness_ms, which it returns so the daemon can renew at a third of it. A daemon that stops beating (down,
+-- or cut off from either) lets it run out, and reads fail closed.
+drop function if exists rebac.heartbeat(text);
+create or replace function rebac.heartbeat(sc text default '*') returns bigint
 language sql volatile as $$
   insert into rebac.watch_state (scope, heartbeat_at) values (sc, now())
-  on conflict (scope) do update set heartbeat_at = now()
+  on conflict (scope) do update set heartbeat_at = now();
+  select coalesce(rebac.setting('max_staleness_ms'), '0')::bigint
 $$;
 
 -- Watch, applied. One Watch message: the relationship changes SpiceDB committed at `token`, as parallel arrays.
@@ -1976,19 +2073,31 @@ language sql volatile as $$
   values ('watch_applied', token, now(), clock_timestamp())
   on conflict (scope) do update set zedtoken = excluded.zedtoken, watched_at = now(), gap_at = clock_timestamp();
   update rebac.sweep_claim set last_at = now() - interval '1 year';
+  select pg_notify('rebac_sweep', '');
   -- A refresh already queued at a token could be served from before the gap: every one runs fully consistent, and one
   -- in flight runs again.
   update rebac.refresh set zedtoken = '', generation = generation + 1;
 $$;
 
 -- The stream is connected and every change it delivered is applied: the applied position is current as of `at` (the
--- time the daemon read SpiceDB's head when it confirms a catch-up, else now).
+-- time the daemon read SpiceDB's head when it confirms a catch-up, else now), and the daemon vouches that it stays
+-- current for max_staleness_ms unless it says otherwise (rebac.watch_lost).
 drop function if exists rebac.watch_alive();
 create or replace function rebac.watch_alive(at timestamptz default null) returns void
 language sql volatile as $$
   update rebac.watch_state set watched_at = now(),
-    current_at = greatest(current_at, least(coalesce(at, now()), now()))
+    current_at = greatest(current_at, least(coalesce(at, now()), now())),
+    current_until = now() + coalesce(rebac.setting('max_staleness_ms'), '0')::bigint * interval '1 millisecond'
   where scope = 'watch_applied'
+$$;
+
+-- The stream stopped being current (it ended, failed to apply a message, or lost the leader lock): end the lease. It
+-- was current until now, so the grace runs from here, exactly as when currency was written every second. A stream that
+-- never caught up holds no lease, and its replay never counts as currency.
+create or replace function rebac.watch_lost() returns void
+language sql volatile as $$
+  update rebac.watch_state set current_at = greatest(current_at, now()), current_until = null
+  where scope = 'watch_applied' and current_until is not null
 $$;
 
 -- The leader fence. Among several daemons, only the one holding the session advisory lock (1919050596, 1) applies
@@ -2023,7 +2132,8 @@ $$;
 --   * THE GRACE: with Watch required, a change made outside rebac.write is applied only once the caught-up stream
 --     delivers it. A set is exact as of the later of its own lookup and the last time Watch was current; it is read
 --     while that is within `watch_grace_ms` (0 turns the grace check off). So a dropped stream fails closed only the
---     principals not looked up since, and only after the grace; POST /lookup re-projects one at once.
+--     principals not looked up since, and only after the grace; POST /lookup re-projects one at once. While the
+--     daemon's lease on currency (`current_until`) runs, the stream is current now.
 create or replace function rebac.watch_ok(t text, looked_up_at timestamptz) returns void
 language plpgsql stable parallel safe as $$
 declare
@@ -2037,6 +2147,7 @@ begin
       using errcode = 'RB503', hint = 'rebac_watch_gap: the sweep the daemon forced, or POST /lookup, re-projects it';
   end if;
   if w.watch_required and grace > 0
+     and coalesce(w.current_until, '-infinity') <= statement_timestamp()
      and coalesce(greatest(w.current_at, looked_up_at), '-infinity')
          < statement_timestamp() - grace * interval '1 millisecond' then
     raise exception 'rebac: the Watch stream has not been current within % ms, and this principal was looked up before', grace
@@ -2050,7 +2161,9 @@ end $$;
 create or replace function rebac.invalidate_closure(why text) returns void
 language sql volatile as $$
   insert into rebac.closure_state (id, state, reason, changed_at) values (true, 'invalid', why, now())
-  on conflict (id) do update set state = 'invalid', reason = excluded.reason, changed_at = now()
+  on conflict (id) do update set state = 'invalid', reason = excluded.reason, changed_at = now();
+  -- The leader re-checks the closure at once rather than at its next timer.
+  select pg_notify('rebac_closure', '');
 $$;
 
 create or replace function rebac.accept_closure() returns void
@@ -2066,6 +2179,13 @@ $$;
 -- re-read every tenant's relationships once at its next start (rebacd backfill does the same for one tenant).
 do $$
 begin
+  -- UPGRADING FROM 0.3: the daemon now beats a lease renewed every third of max_staleness_ms and sweeps daily, so the
+  -- two bounds move with it, from their old defaults only (a value an operator chose stays).
+  if not exists (select 1 from rebac.config where key = 'lease_installed') then
+    update rebac.config set value = '60000' where key = 'max_staleness_ms' and value = '5000';
+    update rebac.config set value = '93600000' where key = 'max_projection_age_ms' and value = '3600000';
+    insert into rebac.config (key, value) values ('lease_installed', now()::text);
+  end if;
   if not exists (select 1 from rebac.config where key = 'node_grants_installed') then
     update rebac.sweep_claim set last_at = now() - interval '1 year';
     insert into rebac.config (key, value) values ('node_grants_installed', now()::text);

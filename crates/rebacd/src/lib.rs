@@ -35,6 +35,7 @@ pub mod revision;
 pub mod spicedb;
 pub mod tls;
 pub mod verify;
+pub mod wake;
 
 /// Everything a loop needs.
 pub struct Ctx {
@@ -49,6 +50,10 @@ pub struct Ctx {
     pub watch_current: std::sync::atomic::AtomicBool,
     /// The backend pid of the connection holding the leader lock, or 0 when this daemon does not lead.
     pub leader_pid: std::sync::atomic::AtomicI32,
+    /// What wakes each loop (`crate::wake`).
+    pub wake: wake::Wake,
+    /// How long a heartbeat or a Watch renewal vouches for: `max_staleness_ms`, as the last beat returned it.
+    pub lease_ms: std::sync::atomic::AtomicU64,
 }
 
 impl Ctx {
@@ -64,7 +69,16 @@ impl Ctx {
             },
         )
         .await?;
-        let projection = db::Projection::load(&pool.get().await?).await?;
+        let db = pool.get().await?;
+        let projection = db::Projection::load(&db).await?;
+        let lease_ms: i64 = db
+            .query_one(
+                "select coalesce(rebac.setting('max_staleness_ms'), '0')::bigint",
+                &[],
+            )
+            .await?
+            .get(0);
+        drop(db);
         Ok(Self {
             config,
             pool,
@@ -73,6 +87,17 @@ impl Ctx {
             closure_kick: tokio::sync::Notify::new(),
             watch_current: std::sync::atomic::AtomicBool::new(false),
             leader_pid: std::sync::atomic::AtomicI32::new(0),
+            wake: wake::Wake::default(),
+            lease_ms: std::sync::atomic::AtomicU64::new(u64::try_from(lease_ms).unwrap_or(0)),
         })
+    }
+
+    /// How often this daemon renews its leases (`crate::wake::renew_every`).
+    #[must_use]
+    pub fn renew_every(&self) -> std::time::Duration {
+        wake::renew_every(
+            self.lease_ms.load(std::sync::atomic::Ordering::Relaxed),
+            self.config.heartbeat_ms,
+        )
     }
 }

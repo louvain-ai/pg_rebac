@@ -4,7 +4,9 @@
 select t.fixture_relations();
 select t.beat();
 set rebac.tenant = 'acme';
-select t.eq(rebac.setting('max_projection_age_ms'), '3600000', 'freshness is on by default, at one hour');
+select t.eq(rebac.setting('max_projection_age_ms'), '93600000', 'freshness is on by default, at 26 hours: a daily sweep and its drain');
+-- An hour from here on, so the ages below read as hours.
+update rebac.config set value = '3600000' where key = 'max_projection_age_ms';
 
 -- Fresh: projected now (the default `looked_up_at`).
 select rebac.project('acme', 'ana', array['c1'], 'tok');

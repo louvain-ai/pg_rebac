@@ -46,16 +46,26 @@ pub struct Config {
     pub lookup_token_env: Option<String>,
     pub deadline_ms: u64,
     pub read_deadline_ms: u64,
+    /// How often the daemon checks that SpiceDB answers. It writes to Postgres far less often: the heartbeat and the
+    /// Watch currency are leases of `max_staleness_ms` (in `rebac.config`), renewed every third of it.
     pub heartbeat_ms: u64,
     pub relay_batch: i32,
     pub relay_per_tenant: i32,
     pub relay_window: i32,
+    /// The first wait after a failed relay pass; failures double it, to 10 s. An idle relay waits for NOTIFY instead.
     pub relay_idle_ms: u64,
     pub relay_lock_timeout_ms: u64,
     pub relay_statement_timeout_ms: u64,
     pub refresh_concurrency: usize,
     pub refresh_lease_ms: i32,
+    /// The wait after a failed refresh pass. An idle refresh worker waits for NOTIFY, or for the next row's due time.
     pub refresh_idle_ms: u64,
+    /// The longest any loop sleeps without being woken: a backstop for a notification lost in a way nothing
+    /// noticed. Every (re)connection of the LISTEN session already wakes every loop once.
+    pub wake_fallback_ms: u64,
+    /// How often the sweep re-projects everyone and re-sends recent revocations once. A backstop: revocations through
+    /// `rebac.write` are in force at commit, Watch applies the rest as delivered, and a refresh whose lookup is
+    /// unchanged writes nothing. Must be below `max_projection_age_ms`.
     pub sweep_interval_ms: i64,
     pub sweep_settle_ms: i64,
     /// Follow SpiceDB's Watch and apply changes made outside `rebac.write` (revocations narrowed at once). On, reads
@@ -104,7 +114,8 @@ impl Default for Config {
             refresh_concurrency: 4,
             refresh_lease_ms: 60_000,
             refresh_idle_ms: 250,
-            sweep_interval_ms: 15 * 60_000,
+            wake_fallback_ms: 10 * 60_000,
+            sweep_interval_ms: 24 * 60 * 60_000,
             sweep_settle_ms: 5 * 60_000,
             watch: true,
             watch_resume_max_age_ms: 60 * 60_000,

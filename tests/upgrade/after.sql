@@ -2,6 +2,8 @@
 select t.beat();
 set rebac.tenant = 'acme';
 select t.eq(rebac.setting('node_grants'), 'on', 'node grants are on after the upgrade');
+select t.eq(rebac.setting('max_staleness_ms'), '60000', 'the liveness bound moves from the old default to the lease''s');
+select t.eq(rebac.setting('max_projection_age_ms'), '93600000', 'and freshness to the daily sweep''s');
 select t.eq(t.set_of(b.p), b.s, 'the same set after the upgrade: ' || b.p) from t.before b;
 select t.ok((select last_at < now() - interval '1 day' from rebac.sweep_claim) is not false,
             'the upgrade forces a sweep, so every principal is re-projected with its memberships');

@@ -1,6 +1,7 @@
-//! The daemon's loops: relay, refresh, resource refresh, sweep, heartbeat, Watch and the closure check.
+//! The daemon's loops: relay, refresh, resource refresh, sweep, heartbeat, Watch and the closure check. Each sleeps
+//! until it is woken (`crate::wake`) or its next piece of work is due, so an idle daemon leaves Postgres idle.
 
-use crate::{config::Mode, project, relay, Ctx};
+use crate::{config::Mode, project, relay, wake::sleep_or_wake, Ctx};
 use futures::{stream, StreamExt};
 use std::{
     sync::{atomic::Ordering, Arc},
@@ -12,47 +13,66 @@ fn backoff(failures: u32, base: Duration) -> Duration {
     (base * 2u32.saturating_pow(failures.min(6))).min(Duration::from_secs(10))
 }
 
+/// Relay the outbox: a pass whenever a write commits (`rebac_outbox`), passes back to back while there is work, and a
+/// doubling wait after a failure.
 pub async fn relay_loop(ctx: Arc<Ctx>, mut stop: watch::Receiver<bool>) {
-    let idle = Duration::from_millis(ctx.config.relay_idle_ms);
+    let first_retry = Duration::from_millis(ctx.config.relay_idle_ms);
     let mut failures = 0u32;
     while !*stop.borrow() {
-        let delay = match relay::relay_once(&ctx).await {
+        match relay::relay_once(&ctx).await {
             Ok(0) => {
                 failures = 0;
-                idle
+                sleep_or_wake(&ctx, &ctx.wake.relay, None, &mut stop).await;
             }
-            Ok(_) => {
-                failures = 0;
-                Duration::ZERO
-            }
+            Ok(_) => failures = 0,
             Err(e) => {
                 failures += 1;
                 if failures == 1 {
                     tracing::error!(error = %crate::logs::kind_of(&e), "relay pass failed");
                 }
-                backoff(failures, idle)
+                let wait = backoff(failures, first_retry);
+                tokio::select! { () = tokio::time::sleep(wait) => {}, _ = stop.changed() => {} }
             }
-        };
-        tokio::select! { () = tokio::time::sleep(delay) => {}, _ = stop.changed() => {} }
+        }
     }
     tracing::debug!("relay_loop stopped");
 }
 
+/// Work both refresh queues: passes back to back while there is work; idle, until a refresh is queued
+/// (`rebac_refresh`) or the next queued row is due (`rebac.refresh_due_ms`: a retry's backoff, a dead daemon's lease).
 pub async fn refresh_loop(ctx: Arc<Ctx>, mut stop: watch::Receiver<bool>) {
-    let idle = Duration::from_millis(ctx.config.refresh_idle_ms);
+    let after_failure = Duration::from_millis(ctx.config.refresh_idle_ms);
     let n = ctx.config.refresh_concurrency;
     while !*stop.borrow() {
-        let worked = match refresh_pass(&ctx, n).await {
-            Ok(w) => w,
+        let wait = match refresh_pass(&ctx, n).await {
+            Ok(0) => match next_refresh_due(&ctx).await {
+                Ok(due) => due,
+                Err(e) => {
+                    tracing::error!(error = %crate::logs::kind_of(&e), "could not read when the next refresh is due");
+                    Some(after_failure)
+                }
+            },
+            Ok(_) => continue,
             Err(e) => {
                 tracing::error!(error = %crate::logs::kind_of(&e), "refresh pass failed");
-                0
+                Some(after_failure)
             }
         };
-        let delay = if worked > 0 { Duration::ZERO } else { idle };
-        tokio::select! { () = tokio::time::sleep(delay) => {}, _ = stop.changed() => {} }
+        sleep_or_wake(&ctx, &ctx.wake.refresh, wait, &mut stop).await;
     }
     tracing::debug!("refresh_loop stopped");
+}
+
+/// How long until a queued refresh can be claimed; None when both queues are empty.
+async fn next_refresh_due(ctx: &Ctx) -> anyhow::Result<Option<Duration>> {
+    let due: Option<i64> = ctx
+        .pool
+        .get()
+        .await?
+        .query_one("select rebac.refresh_due_ms()", &[])
+        .await?
+        .get(0);
+    Ok(due.map(|ms| Duration::from_millis(u64::try_from(ms).unwrap_or(0))))
 }
 
 /// One pass over both refresh queues. Returns how many items it worked.
@@ -191,62 +211,76 @@ async fn viewers(
     Ok(out)
 }
 
+/// The backstop: once every `sweep_interval_ms` the leader re-sends recent revocations once and re-projects everyone
+/// (`rebac.sweep`). It sleeps until the sweep is due (`rebac.sweep_due_ms`), or until a Watch gap forces it
+/// (`rebac_sweep`); a daemon that does not lead looks again every `leader_retry_ms`, without asking Postgres.
 pub async fn sweep_loop(ctx: Arc<Ctx>, mut stop: watch::Receiver<bool>) {
-    // How often a replica looks whether the sweep is due (rebac.sweep decides, from sweep_interval_ms): at most a minute.
-    let check = Duration::from_millis(
-        u64::try_from(ctx.config.sweep_interval_ms).map_or(60_000, |ms| ms.min(60_000)),
-    );
-    let requeue = ctx.config.mode == Mode::Live;
-    loop {
-        tokio::select! { () = tokio::time::sleep(check) => {}, _ = stop.changed() => {} }
-        if *stop.borrow() {
-            return;
-        }
-        if !crate::leader::is_leader(&ctx) {
-            continue;
-        }
-        let r = async {
-            let c = ctx.pool.get().await?;
-            let row = c
-                .query_one(
-                    "select requeued, principals from rebac.sweep($1, $2, $3)",
-                    &[
-                        &ctx.config.sweep_interval_ms,
-                        &ctx.config.sweep_settle_ms,
-                        &requeue,
-                    ],
-                )
-                .await?;
-            anyhow::Ok((row.get::<_, i64>(0), row.get::<_, i64>(1)))
-        }
-        .await;
-        match r {
-            Ok((0, 0)) => {}
-            Ok((requeued, principals)) => tracing::info!(requeued, principals, "permission sweep"),
-            Err(e) => tracing::error!(error = %crate::logs::kind_of(&e), "permission sweep failed"),
-        }
+    let not_leading = Duration::from_millis(ctx.config.leader_retry_ms.max(100));
+    while !*stop.borrow() {
+        let wait = if crate::leader::is_leader(&ctx) {
+            match sweep_if_due(&ctx).await {
+                Ok(wait) => wait,
+                Err(e) => {
+                    tracing::error!(error = %crate::logs::kind_of(&e), "permission sweep failed");
+                    Duration::from_secs(60)
+                }
+            }
+        } else {
+            not_leading
+        };
+        sleep_or_wake(&ctx, &ctx.wake.sweep, Some(wait), &mut stop).await;
     }
 }
 
-/// The heartbeat the staleness bound reads. Beaten only while SpiceDB answers and Postgres takes the write, so a
-/// daemon that is down or cut off from SpiceDB stops beating and reads fail closed once the bound passes. It does NOT
-/// require the Watch stream: a dropped stream is judged per principal in SQL (`rebac.watch_ok`), so only the principals
-/// not looked up since the stream was last current fail closed, after `watch_grace_ms`.
+/// Sweep when due; return how long until the next one.
+async fn sweep_if_due(ctx: &Ctx) -> anyhow::Result<Duration> {
+    let c = ctx.pool.get().await?;
+    let interval = ctx.config.sweep_interval_ms;
+    let due: i64 = c
+        .query_one("select rebac.sweep_due_ms($1)", &[&interval])
+        .await?
+        .get(0);
+    if due > 0 {
+        return Ok(Duration::from_millis(u64::try_from(due).unwrap_or(0)));
+    }
+    let requeue = ctx.config.mode == Mode::Live;
+    let row = c
+        .query_one(
+            "select requeued, principals from rebac.sweep($1, $2, $3)",
+            &[&interval, &ctx.config.sweep_settle_ms, &requeue],
+        )
+        .await?;
+    let (requeued, principals): (i64, i64) = (row.get(0), row.get(1));
+    if requeued > 0 || principals > 0 {
+        tracing::info!(requeued, principals, "permission sweep");
+    }
+    Ok(Duration::from_millis(u64::try_from(interval).unwrap_or(0)))
+}
+
+/// The heartbeat the liveness bound reads, as a lease. SpiceDB is asked every `heartbeat_ms`; Postgres is written
+/// only to renew the lease, every third of `max_staleness_ms`, and only while SpiceDB answers, so a daemon that is
+/// down or cut off from SpiceDB lets it run out and reads fail closed. It does NOT require the Watch stream: a dropped
+/// stream is judged per principal in SQL (`rebac.watch_ok`).
 pub async fn heartbeat_loop(ctx: Arc<Ctx>, mut stop: watch::Receiver<bool>) {
     let every = Duration::from_millis(ctx.config.heartbeat_ms);
     let mut was_ok = true;
+    let mut renew_at = tokio::time::Instant::now();
     while !*stop.borrow() {
-        let ok = match ctx
+        let mut ok = ctx
             .spicedb
             .read_schema(Duration::from_millis(ctx.config.heartbeat_ms.max(500) * 2))
             .await
-        {
-            Ok(_) => match ctx.pool.get().await {
-                Ok(c) => c.execute("select rebac.heartbeat('*')", &[]).await.is_ok(),
-                Err(_) => false,
-            },
-            Err(_) => false,
-        };
+            .is_ok();
+        if ok && tokio::time::Instant::now() >= renew_at {
+            match renew_lease(&ctx).await {
+                Ok(()) => renew_at = tokio::time::Instant::now() + ctx.renew_every(),
+                Err(_) => ok = false,
+            }
+        }
+        if !ok {
+            // Renewed the moment both answer again.
+            renew_at = tokio::time::Instant::now();
+        }
         if ok != was_ok {
             if ok {
                 tracing::info!("heartbeat resumed");
@@ -258,6 +292,20 @@ pub async fn heartbeat_loop(ctx: Arc<Ctx>, mut stop: watch::Receiver<bool>) {
         tokio::select! { () = tokio::time::sleep(every) => {}, _ = stop.changed() => {} }
     }
     tracing::debug!("heartbeat_loop stopped");
+}
+
+/// One beat. It returns the lease's length, so a change to `max_staleness_ms` reaches the daemon's cadence.
+async fn renew_lease(ctx: &Ctx) -> anyhow::Result<()> {
+    let lease: i64 = ctx
+        .pool
+        .get()
+        .await?
+        .query_one("select rebac.heartbeat('*')", &[])
+        .await?
+        .get(0);
+    ctx.lease_ms
+        .store(u64::try_from(lease).unwrap_or(0), Ordering::Relaxed);
+    Ok(())
 }
 
 /// Watch, applied. Follows SpiceDB's changes to the closure's types and applies the ones that did not come through
@@ -281,6 +329,7 @@ pub async fn watch_loop(ctx: Arc<Ctx>, mut stop: watch::Receiver<bool>) {
         }
         let r = watch_once(&ctx, &mut stop).await;
         ctx.watch_current.store(false, Ordering::SeqCst);
+        end_currency(&ctx).await;
         if *stop.borrow() {
             return;
         }
@@ -300,6 +349,18 @@ pub async fn watch_loop(ctx: Arc<Ctx>, mut stop: watch::Receiver<bool>) {
         tokio::select! { () = tokio::time::sleep(backoff(failures, Duration::from_millis(500))) => {}, _ = stop.changed() => {} }
     }
     tracing::debug!("watch_loop stopped");
+}
+
+/// The stream is no longer current: end its lease now rather than let it run out (`rebac.watch_lost`). Fenced, so a
+/// daemon that lost the leader lock never ends its successor's lease; if Postgres cannot be reached the lease runs out
+/// on its own.
+async fn end_currency(ctx: &Ctx) {
+    if ctx.config.mode != Mode::Live {
+        return;
+    }
+    if let Err(e) = crate::leader::fenced_execute(ctx, "select rebac.watch_lost()", &[]).await {
+        tracing::debug!(error = %crate::logs::kind_of(&e), "could not end the Watch lease; it runs out on its own");
+    }
 }
 
 /// How the next stream opens.
@@ -617,12 +678,25 @@ impl Currency {
     }
 }
 
-/// Connected, and everything delivered is applied: the position is current as of now.
-async fn beat(ctx: &Ctx) -> anyhow::Result<()> {
+/// Connected, and everything delivered is applied: the position is current as of now, and the lease on it renewed.
+/// A checkpoint delivered since the last beat (`checkpoint`) is stored as the applied position in the same
+/// transaction: it carried no change, so it is not worth a transaction of its own.
+async fn beat(ctx: &Ctx, checkpoint: Option<String>) -> anyhow::Result<()> {
     if !crate::leader::is_leader(ctx) {
         anyhow::bail!("no longer the leader: stopping the Watch stream");
     }
-    crate::leader::fenced_execute(ctx, "select rebac.watch_alive()", &[]).await?;
+    let mut db = ctx.pool.get().await?;
+    let tx = db.transaction().await?;
+    crate::leader::assert_leader(ctx, &tx).await?;
+    tx.execute("select rebac.watch_alive()", &[]).await?;
+    if let Some(position) = checkpoint {
+        tx.execute(
+            "update rebac.watch_state set zedtoken = $1 where scope = 'watch_applied'",
+            &[&position],
+        )
+        .await?;
+    }
+    tx.commit().await?;
     Ok(())
 }
 
@@ -668,13 +742,14 @@ async fn watch_once(ctx: &Ctx, stop: &mut watch::Receiver<bool>) -> anyhow::Resu
     // Only a stream resumed from a stored position can have that position refused.
     let resumed = from.is_some();
     let mut currency = Currency::open(ctx, apply, from.as_deref()).await?;
-    let mut alive = tokio::time::interval(Duration::from_millis(ctx.config.heartbeat_ms.max(100)));
+    // A caught-up stream renews its lease on currency at the heartbeat's cadence, not every second.
+    let mut alive = tokio::time::interval(ctx.renew_every());
     let open = ctx.spicedb.watch(types_watched(), from);
     tokio::pin!(open);
     let opened = loop {
         tokio::select! {
             s = &mut open => break s,
-            _ = alive.tick(), if currency.beating() => beat(ctx).await?,
+            _ = alive.tick(), if currency.beating() => beat(ctx, None).await?,
             _ = stop.changed() => return Ok(Resume::Same),
         }
     };
@@ -687,11 +762,12 @@ async fn watch_once(ctx: &Ctx, stop: &mut watch::Receiver<bool>) -> anyhow::Resu
     let catch_up_within = 6 * ctx.config.deadline();
     let catch_up_by = tokio::time::Instant::now() + catch_up_within;
     let mut first = true;
+    let mut checkpoint: Option<String> = None;
     loop {
         let msg = tokio::select! {
             m = stream.message() => m,
             _ = alive.tick(), if currency.beating() => {
-                beat(ctx).await?;
+                beat(ctx, checkpoint.take()).await?;
                 continue;
             }
             () = tokio::time::sleep_until(catch_up_by), if currency.replaying() => {
@@ -709,7 +785,16 @@ async fn watch_once(ctx: &Ctx, stop: &mut watch::Receiver<bool>) -> anyhow::Resu
             Err(e) => return Err(e.into()),
         };
         first = false;
-        let token = apply_message(ctx, &msg, apply).await?;
+        // A live stream's checkpoint (no change; the Postgres datastore sends one about every 5 s when idle) is applied
+        // by remembering its position until the next beat: an idle store costs Postgres nothing per checkpoint.
+        let token = if apply && msg.updates.is_empty() && !msg.schema_updated {
+            let position = msg.changes_through.as_ref().map(|t| t.token.clone());
+            checkpoint = position.clone().or(checkpoint);
+            position
+        } else {
+            checkpoint = None;
+            apply_message(ctx, &msg, apply).await?
+        };
         currency.observe(ctx, token.as_deref()).await?;
         if msg.schema_updated {
             // The closure loop re-derives it; this stream ends so it reopens on the types the new closure names.
@@ -744,11 +829,11 @@ pub async fn closure_loop(ctx: Arc<Ctx>, mut stop: watch::Receiver<bool>) {
     let mut unsupported = false;
     let mut failures = 0u32;
     while !*stop.borrow() {
-        tokio::select! {
-            () = tokio::time::sleep(every) => {},
-            () = ctx.closure_kick.notified() => {},
-            _ = stop.changed() => {},
-        }
+        let kicked = tokio::select! {
+            () = tokio::time::sleep(every) => false,
+            () = ctx.closure_kick.notified() => true,
+            _ = stop.changed() => false,
+        };
         if *stop.borrow() {
             break;
         }
@@ -757,12 +842,18 @@ pub async fn closure_loop(ctx: Arc<Ctx>, mut stop: watch::Receiver<bool>) {
         }
         let r = async {
             let text = ctx.spicedb.read_schema(ctx.config.deadline()).await?;
-            let invalid = ctx.config.mode == Mode::Live
-                && crate::closure::closure_invalid(&ctx.pool.get().await?).await?;
-            // Unchanged text: nothing to do, unless an earlier rebuild left the closure invalid (then retry it). An
-            // unsupported schema stays invalid until its text changes.
-            if last.as_deref() == Some(text.as_str()) && (!invalid || unsupported) {
-                return anyhow::Ok(());
+            // Unchanged text and no kick: nothing to do, and nothing to ask Postgres. A kick (Watch's schema notice,
+            // or `rebac_closure` when the closure was invalidated) re-reads its state: an invalid closure is rebuilt,
+            // but an unsupported schema stays invalid until its text changes.
+            if last.as_deref() == Some(text.as_str()) {
+                if !kicked {
+                    return anyhow::Ok(());
+                }
+                let invalid = ctx.config.mode == Mode::Live
+                    && crate::closure::closure_invalid(&ctx.pool.get().await?).await?;
+                if !invalid || unsupported {
+                    return anyhow::Ok(());
+                }
             }
             let outcome = crate::closure::recheck(&ctx).await?;
             tracing::info!(?outcome, "closure re-checked");

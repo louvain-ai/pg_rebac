@@ -197,6 +197,7 @@ async fn run_verify(ctx: &Ctx, args: VerifyArgs) -> anyhow::Result<bool> {
 }
 
 async fn run(ctx: Arc<Ctx>) -> anyhow::Result<()> {
+    check_sweep_fits_freshness(&ctx).await?;
     // A Watch position before any loop projects anything, so a first start's gap precedes every lookup of this run.
     // With leader election on, the leader's Watch stream stores it (a first stream with no position restarts from
     // head and records the gap); a daemon that is not the leader must not record a gap of its own.
@@ -215,6 +216,10 @@ async fn run(ctx: Arc<Ctx>) -> anyhow::Result<()> {
     }
     let (stop_tx, stop) = tokio::sync::watch::channel(false);
     let mut tasks = vec![
+        (
+            "listen",
+            tokio::spawn(rebacd::wake::listen_loop(ctx.clone(), stop.clone())),
+        ),
         (
             "refresh",
             tokio::spawn(loops::refresh_loop(ctx.clone(), stop.clone())),
@@ -283,6 +288,36 @@ async fn run(ctx: Arc<Ctx>) -> anyhow::Result<()> {
         tracing::warn!(task = "http", "the HTTP server did not stop in time");
     }
     tracing::info!("stopped");
+    Ok(())
+}
+
+/// A sweep interval at or above the freshness bound would fail every principal closed (`RB503`) between sweeps, so
+/// the daemon refuses to start with one. With Watch off the sweep is also the only bound on changes made outside
+/// `rebac.write`, which a daily sweep makes a day: said once, at start.
+async fn check_sweep_fits_freshness(ctx: &Ctx) -> anyhow::Result<()> {
+    let age: i64 = ctx
+        .pool
+        .get()
+        .await?
+        .query_one(
+            "select coalesce(rebac.setting('max_projection_age_ms'), '0')::bigint",
+            &[],
+        )
+        .await?
+        .get(0);
+    let sweep = ctx.config.sweep_interval_ms;
+    if age > 0 && sweep >= age {
+        anyhow::bail!(
+            "sweep_interval_ms ({sweep}) is not below rebac.config's max_projection_age_ms ({age}): every set would \
+             fail closed between sweeps; raise the bound (update rebac.config) or shorten the sweep"
+        );
+    }
+    if !ctx.config.watch {
+        tracing::warn!(
+            sweep_interval_ms = sweep,
+            "watch = false: a change made outside rebac.write reaches the projection only at the next sweep"
+        );
+    }
     Ok(())
 }
 

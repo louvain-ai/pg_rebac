@@ -1,5 +1,41 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- **rebacd waits for change instead of polling.** One connection LISTENs to `rebac_outbox` (already notified on every
+  write), `rebac_refresh` (new: a refresh queued, or queued again), `rebac_sweep` (new: a Watch gap forcing the sweep)
+  and `rebac_closure` (new: the closure invalidated). The relay and the refresh workers no longer poll every 200 ms
+  and 250 ms; the refresh workers sleep until the next queued row is due (`rebac.refresh_due_ms`, new), the leader
+  until the sweep is due (`rebac.sweep_due_ms`, new), and the closure check asks Postgres only when the schema text
+  changed or something woke it. `wake_fallback_ms` (10 minutes) bounds any sleep. LISTEN, like the leader lock, needs
+  a session, not a transaction-mode pooler. Over two idle minutes against SpiceDB in memory, 47 transactions, 24 rows written and
+  8.8 kB of WAL, where 0.3.1 took 2,873, 227 and 42.5 kB (`examples/idle-traffic`, new).
+- **The heartbeat is a lease.** `rebac.heartbeat` returns `max_staleness_ms`, and the daemon renews it every third
+  of that while SpiceDB and Postgres answer, instead of writing every second. `max_staleness_ms` defaults to 60,000
+  (was 5,000). Watch currency is a lease too (`watch_state.current_until`, new): a caught-up stream renews it at the
+  same cadence and ends it the moment it stops being current (`rebac.watch_lost`, new); while it runs, every set
+  reads. A daemon that dies without ending its leases now fails reads closed within `max_staleness_ms`, where a beat
+  a second made that 5 s; a stream that drops still fails its principals closed after `watch_grace_ms`. The leader
+  watches its lock connection's task instead of querying it, and an idle store's Watch checkpoints are stored with
+  the next renewal instead of one transaction each.
+- **The sweep runs daily** (`sweep_interval_ms` 86,400,000, was 900,000), and `max_projection_age_ms` defaults to
+  93,600,000, 26 hours (was one hour). The daemon refuses to start with a sweep interval at or above the bound. With
+  `watch = false` the sweep is the only bound on changes made outside `rebac.write`, which it says at start.
+- **An unchanged lookup writes nothing.** A refresh hashes its lookup (SHA-256, in the daemon) and, when the hash
+  matches the one the set was projected from and no holder's version has moved since, `rebac.confirm` (new) moves only
+  the lookup's time and token: no projection row, and the version stays, so caches keyed on it stay warm.
+  `rebac.project` takes the hash as an optional last argument; `principal_state.digest` and `digest_holders` are new.
+  On `sweep_bench`'s 2,000 principals (one run each), a sweep over unchanged sets ran 22% faster with grant nodes on
+  and 28% faster with them off, and wrote 68% fewer rows with them off; `sweep_bench` now reports what a sweep writes.
+
+### Upgrading
+
+- Re-running the SQL moves `max_staleness_ms` from 5,000 to 60,000 and `max_projection_age_ms` from 3,600,000 to
+  93,600,000, once, and only where they still hold the old defaults. A 0.3 daemon keeps working against it (its beat
+  each second is a lease renewed early).
+
 ## 0.3.0
 
 ### Security
