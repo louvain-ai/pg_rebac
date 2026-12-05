@@ -101,7 +101,7 @@ disagree:
 |---|---|
 | `resource_type` | `container` |
 | `permission` | `view` |
-| `subject_type` | `user` |
+| `subject_type` | `user` (a comma-separated list, the first the default: with `user,key`, a principal `alice` reads as `user:<tenant>/alice` and `key:01K` as `key:<tenant>/01K`; every listed type must be defined in the SpiceDB schema, or rebacd refuses to start) |
 | `tenant_separator` | `/` (object ids are `<tenant>/<id>`; empty when ids carry no prefix; a tenant name may not contain it, `RB422`) |
 | `implicit_subject` | `true` |
 | `max_staleness_ms` | 5000 (liveness: the daemon's heartbeat) |

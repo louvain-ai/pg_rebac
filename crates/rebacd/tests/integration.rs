@@ -12,6 +12,7 @@ use std::time::Duration;
 
 const SCHEMA: &str = r"
 definition user {}
+definition key {}
 definition workspace {
   relation member: user
   relation admin: user
@@ -22,7 +23,7 @@ definition group {
 definition container {
   relation workspace: workspace
   relation parent: container
-  relation member: user | group#member | user:*
+  relation member: user | group#member | user:* | key
   relation editor: user
   permission view = member + editor + workspace->admin + parent->view
 }
@@ -130,6 +131,14 @@ async fn the_daemon_end_to_end() {
     std::env::set_var("REBAC_IT_TOKEN", KEY);
     let url = fresh_db("rebacd_it").await;
     std::env::set_var("REBAC_IT_DB", &url);
+    // Two subject types: a principal named `key:<id>` reads as SpiceDB's `key:<tenant>/<id>` (`keys_are_principals`).
+    let (db, conn) = tokio_postgres::connect(&url, tokio_postgres::NoTls)
+        .await
+        .unwrap();
+    tokio::spawn(conn);
+    db.batch_execute("update rebac.config set value = 'user,key' where key = 'subject_type'")
+        .await
+        .unwrap();
     let endpoint =
         std::env::var("REBAC_IT_SPICEDB").unwrap_or_else(|_| "http://127.0.0.1:50061".into());
 
@@ -1149,9 +1158,109 @@ async fn the_daemon_end_to_end() {
         closure::Recheck::Rebuilt
     );
 
+    keys_are_principals(&ctx).await;
+    one_subject_type(&endpoint).await;
+
     one_leader(&ctx, &endpoint).await;
 
     the_lookup_endpoint(ctx).await;
+}
+
+/// One subject type, on a database of its own: the daemon projects users exactly as before, a key SpiceDB holds names
+/// no principal, and a listed type the schema does not define refuses the start.
+async fn one_subject_type(endpoint: &str) {
+    let url = fresh_db("rebacd_it_single").await;
+    std::env::set_var("REBAC_IT_SINGLE_DB", &url);
+    let ctx = Ctx::connect(config("REBAC_IT_SINGLE_DB", endpoint, Mode::Live))
+        .await
+        .unwrap();
+    closure::check_at_start(&ctx, true).await.unwrap();
+    let vault = op(true, "container:acme/vault", "member", "key:acme/k2");
+    ctx.spicedb
+        .write(std::slice::from_ref(&vault), Duration::from_secs(5))
+        .await
+        .unwrap();
+    backfill::backfill(&ctx, "acme").await.unwrap();
+    let d = verify::diff(&ctx, "acme", None, verify::Against::SpiceDb)
+        .await
+        .unwrap();
+    assert_eq!(
+        (d.extra_rows, d.missing_rows, d.unavailable),
+        (0, 0, 0),
+        "with one type, every user reads as SpiceDB says: {d:?}"
+    );
+    let keys: i64 = ctx
+        .pool
+        .get()
+        .await
+        .unwrap()
+        .query_one(
+            "select count(*) from rebac.principal_state where principal like 'key:%'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(
+        keys, 0,
+        "with one type, a key SpiceDB holds names no principal"
+    );
+    ctx.spicedb
+        .write(
+            &[TupleOp {
+                touch: false,
+                ..vault
+            }],
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+
+    sql(
+        &ctx,
+        "update rebac.config set value = 'user,robot' where key = 'subject_type'",
+    )
+    .await;
+    let undefined = Ctx::connect(config("REBAC_IT_SINGLE_DB", endpoint, Mode::Live))
+        .await
+        .unwrap();
+    let refused = closure::check_at_start(&undefined, true).await.unwrap_err();
+    assert!(
+        format!("{refused:#}").contains("does not define: robot"),
+        "a listed type the schema does not define refuses the start: {refused:#}"
+    );
+}
+
+/// A second subject type: a key is granted, looked up, revoked at commit and checked against SpiceDB as a user is,
+/// and a user with the same id is someone else.
+async fn keys_are_principals(ctx: &Ctx) {
+    sql(ctx, "set rebac.tenant = 'acme'; select rebac.write('touch', 'container:acme/vault', 'member', 'key:acme/k1')").await;
+    relay::relay_once(ctx).await.unwrap();
+    project::refresh_one(ctx, "acme", "key:k1", None, Duration::from_secs(2))
+        .await
+        .unwrap();
+    assert_eq!(set_of(ctx, "acme", "key:k1").await, vec!["vault"]);
+    project::refresh_one(ctx, "acme", "k1", None, Duration::from_secs(2))
+        .await
+        .unwrap();
+    assert!(
+        set_of(ctx, "acme", "k1").await.is_empty(),
+        "the user k1 is not the key k1"
+    );
+    sql(ctx, "begin; set local rebac.tenant = 'acme'; select rebac.write('delete', 'container:acme/vault', 'member', 'key:acme/k1'); commit").await;
+    assert!(
+        set_of(ctx, "acme", "key:k1").await.is_empty(),
+        "a key's revocation is in force at commit"
+    );
+    relay::relay_once(ctx).await.unwrap();
+    let d = verify::diff(ctx, "acme", None, verify::Against::SpiceDb)
+        .await
+        .unwrap();
+    assert_eq!(
+        (d.extra_rows, d.missing_rows, d.unavailable),
+        (0, 0, 0),
+        "{d:?}"
+    );
 }
 
 /// With Watch on but its stream not current, the daemon still beats: the stream is judged PER PRINCIPAL

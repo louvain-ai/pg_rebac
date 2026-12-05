@@ -228,11 +228,17 @@ from SpiceDB, and `rebacd verify --all-tenants --shadow` compares the two and fa
     its cap, or SpiceDB could not be asked.
 
   A missing `rebac.tenant` is an error too, `RB400`.
+- **More than one kind of reader.** `subject_type` in `rebac.config` is a list, the first the default: with `user,key`,
+  a principal `alice` reads as SpiceDB's `user:<tenant>/alice`, and `key:01K` as `key:<tenant>/01K`, each looked up,
+  narrowed and verified as the other. A name spelling the default type (`user:alice`) or an unlisted one reads as no
+  subject of its own, and rebacd refuses a listed type the schema does not define.
 - **Revocations in force at commit.** Write relationships with `rebac.write(op, resource, relation, subject)` in
   your own transaction. A deferred trigger removes every revocation it queued from the projection before the
   transaction commits, whether or not SpiceDB or the daemon is up. This holds for direct relations, arrows, subject
   sets and wildcards, including a refresh racing the commit, and needs READ COMMITTED: a revocation in a REPEATABLE READ
   or SERIALIZABLE transaction is refused (`RB422`). See [`docs/guarantees.md`](docs/guarantees.md).
+  `rebac.write` answers the write's id, and `rebac.relayed(ids)` says whether those writes have reached SpiceDB: false
+  while one waits in this tenant's outbox, true once none does, and `RB422` for a write SpiceDB refused or a NULL id.
 - **Group and company-wide grants stored once.** A grant to a subject set or a wildcard is one row per container,
   held by its grant node, which each member reads through at query time. The projection grows with grants, not with
   people times containers: at 100,000 people, 302 MB where per-principal rows took 26.9 GB

@@ -4,7 +4,11 @@ description: One read primitive, inlined by the planner, with three distinct ans
 ---
 
 `rebac.readable` is a local, per-tenant projection of one SpiceDB permission, `container#view` by default. One row
-is one container a holder may view. Its primary key is `(tenant, principal, container)`, and a second index on
+is one container a holder may view. A principal reads as a subject of one of the projected subject types
+(`subject_type`, a list whose first entry is the default): `alice` as `user:<tenant>/alice`, and with `user,key`,
+`key:01K` as `key:<tenant>/01K`. A name spelling the default type (`user:alice`) or a type not listed reads as no
+subject of its own; its explicit links still apply. rebacd refuses to start on a listed type the SpiceDB schema does
+not define. Its primary key is `(tenant, principal, container)`, and a second index on
 `(tenant, container)` serves narrowing.
 
 A holder is a principal, or a grant node. A grant to a subject set (`group:eng#member`) or to a wildcard (`user:*`)
