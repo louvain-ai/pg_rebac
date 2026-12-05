@@ -1,5 +1,7 @@
 use super::*;
 
+const FLATTENS: Shapes = Shapes { nested_sets: true };
+
 /// The shape the closure is built for: a projected type whose view is a union of direct relations, a self-arrow, and a
 /// relation reached through an arrow to another type. (Not any one product's schema; the generic shape.)
 const SHAPE: &str = r"
@@ -160,6 +162,38 @@ fn refuses_caveats_expiry_wildcards_and_subject_sets() {
         "definition user {} definition group { relation m: user permission member = m } \
          definition doc { relation reader: group#member permission view = reader }",
         "not a permission",
+    );
+}
+
+#[test]
+fn a_storage_that_flattens_nested_sets_accepts_them_and_nothing_else_new() {
+    let nested = parse(
+        "definition user {} definition team { relation member: user } \
+         definition group { relation member: user | group#member | team#member } \
+         definition doc { relation reader: group#member permission view = reader }",
+    )
+    .unwrap();
+    let refused = closure(&nested, "doc", "view").unwrap_err().to_string();
+    assert!(
+        refused.contains("group#member") && refused.contains("no nested sets"),
+        "the projection refuses nested sets, naming the relation: {refused}"
+    );
+    assert_eq!(
+        closure_with(&nested, "doc", "view", FLATTENS).unwrap(),
+        vec![
+            rel("doc", "reader", Kind::Direct, None, None),
+            rel("group", "member", Kind::Set, None, None),
+            rel("team", "member", Kind::Set, None, None),
+        ]
+    );
+    let wildcard = parse(
+        "definition user {} definition group { relation member: user:* } \
+         definition doc { relation reader: group#member permission view = reader }",
+    )
+    .unwrap();
+    assert!(
+        closure_with(&wildcard, "doc", "view", FLATTENS).is_err(),
+        "a wildcard member is still refused"
     );
 }
 

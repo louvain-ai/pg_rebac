@@ -32,6 +32,8 @@
 
 ### Added
 
+- **`rebac_schema::closure_with`** derives the closure for a storage that keeps more shapes narrow than the projection
+  (`Shapes::nested_sets`). `closure` still refuses nested groups, naming the relation.
 - **SpiceDB reads at a chosen revision** (`spicedb::At`: the configured consistency, exactly a token's revision, or
   the latest), through `lookup_resources_at` and `read_matching`.
 - **`rebacd run` refuses a daemon role whose connection limit is too small** for every running daemon
