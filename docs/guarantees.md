@@ -91,7 +91,8 @@
      over-cap set are each `RB503`. So is a principal reading through a grant node that is unavailable, over its
      cap or stale.
    - A principal one of whose subjects was unlinked (its `rebac.subject` row deleted, untrusted or moved) is `RB503`
-     until it is re-projected, which is queued first and fully consistent.
+     whatever the freshness settings, until a refresh that began after the unlink re-projects it; that refresh is
+     queued first and fully consistent, and one already in flight stores nothing.
    - A node name read as a principal is `RB400`.
    - None of these is an empty set, or a wider one.
 
@@ -148,6 +149,12 @@
       relayed deletes does not apply here).
     - The daemon's own relayed writes are recognised and skipped: the same operation on the same relationship is in
       the outbox either undelivered or delivered at the very token Watch reports.
+    - **Withdraw ours only.** The daemon signs every write with the deployment's id (`deployment_id`, as SpiceDB
+      transaction metadata), and Watch reports it back. A signed change no outbox row recorded is a relay's write
+      that SpiceDB committed late. If the daemon's latest write of that relationship says otherwise (a grant landing
+      after its revocation), that write is made again, through the outbox, so it is narrowed at commit and relayed. A
+      change anyone else makes is never undone. With `watch = false` there is no signature to read, and such a late
+      grant stands.
 
     **The bound.** While the stream is connected, a revocation made directly in SpiceDB leaves the projection within
     the time SpiceDB's Watch takes to deliver it plus one `apply_watch` transaction. (Measured once in the integration

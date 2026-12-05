@@ -108,7 +108,7 @@ A revocation through `rebac.write` is in force when its transaction commits. A r
 leaves the projection as Watch delivers it, or reads fail closed. A grant shows up after the relay delivers it and a
 refresh runs, which looks up `at_least_as_fresh` the zedtoken SpiceDB wrote it at. That default can be served up to
 SpiceDB's revision quantization (5 s) before a later delete, so a relayed arrow or group revocation may briefly regrow
-until the delete is re-sent, within about twice `sweep_settle_ms`; `consistency = "fully_consistent"` closes that window
+until the refresh its delivery queues at the delete's token; `consistency = "fully_consistent"` closes that window
 ([consistency](/docs/concepts/consistency/)).
 
 ## Can a role read a fenced table without the fence?

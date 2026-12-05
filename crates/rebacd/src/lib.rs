@@ -71,6 +71,11 @@ impl Ctx {
         .await?;
         let db = pool.get().await?;
         let projection = db::Projection::load(&db).await?;
+        let writer: String = db
+            .query_one("select rebac.setting('deployment_id')", &[])
+            .await?
+            .get(0);
+        let spicedb = spicedb.signed_by(writer);
         let lease_ms: i64 = db
             .query_one(
                 "select coalesce(rebac.setting('max_staleness_ms'), '0')::bigint",

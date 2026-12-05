@@ -63,10 +63,12 @@ pub struct Config {
     /// The longest any loop sleeps without being woken: a backstop for a notification lost in a way nothing
     /// noticed. Every (re)connection of the LISTEN session already wakes every loop once.
     pub wake_fallback_ms: u64,
-    /// How often the sweep re-projects everyone and re-sends recent revocations once. A backstop: revocations through
+    /// How often the sweep re-projects everyone. A backstop: revocations through
     /// `rebac.write` are in force at commit, Watch applies the rest as delivered, and a refresh whose lookup is
     /// unchanged writes nothing. Must be below `max_projection_age_ms`.
     pub sweep_interval_ms: i64,
+    /// Ignored since 0.4, when the blind re-send of recent revocations it timed was removed; still accepted so that
+    /// existing configuration files load.
     pub sweep_settle_ms: i64,
     /// Follow SpiceDB's Watch and apply changes made outside `rebac.write` (revocations narrowed at once). On, reads
     /// also depend on the stream, per principal (`rebac.watch_ok`, `watch_grace_ms`): a store that cannot serve Watch

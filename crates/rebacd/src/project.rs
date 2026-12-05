@@ -213,6 +213,14 @@ pub async fn refresh_one(
         &[&tenant, &principal],
     )
     .await?;
+    // Before the subjects are read: a subject unlinked from here on makes rebac.project store nothing.
+    let subjects_seen: Option<i64> = if ctx.config.mode == Mode::Live {
+        tx.query_one("select rebac.begin_refresh($1, $2)", &[&tenant, &principal])
+            .await?
+            .get(0)
+    } else {
+        None
+    };
     let pending: BTreeSet<String> = tx
         .query(
             "select rebac.pending_revoked($1, $2)",
@@ -272,7 +280,7 @@ pub async fn refresh_one(
     } else {
         stats.containers = tx
             .query_one(
-                "select rebac.project($1, $2, $3, $4, $5, $6, $7, $8)",
+                "select rebac.project($1, $2, $3, $4, $5, $6, $7, $8, $9)",
                 &[
                     &tenant,
                     &principal,
@@ -282,6 +290,7 @@ pub async fn refresh_one(
                     &looked_up_at,
                     &nodes,
                     &digest,
+                    &subjects_seen,
                 ],
             )
             .await?

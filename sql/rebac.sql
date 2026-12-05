@@ -64,7 +64,9 @@ insert into rebac.config (key, value) values
   ('wildcard_probe', '__rebac_anyone__'),
   -- With Watch required, how long a set stays readable after both its own lookup and the stream's last current
   -- moment (rebac.watch_ok).
-  ('watch_grace_ms', '5000')
+  ('watch_grace_ms', '5000'),
+  -- This deployment's name, which rebacd signs its SpiceDB writes with, so Watch can tell them from anyone else's.
+  ('deployment_id', gen_random_uuid()::text)
 on conflict (key) do nothing;
 
 create or replace function rebac.setting(k text) returns text
@@ -119,6 +121,9 @@ create table if not exists rebac.principal_state (
   -- moves the lookup time. Anything that changes the set since (narrowing, a node's refresh) moves a version.
   digest         bytea,
   digest_holders text,
+  -- Moves whenever one of the principal's subjects is unlinked (rebac.subject_unlinked), so a refresh that read the
+  -- old subjects cannot store what they granted (rebac.begin_refresh, rebac.project).
+  subjects_version bigint not null default 0,
   primary key (tenant, principal)
 );
 
@@ -290,6 +295,7 @@ alter table rebac.outbox add column if not exists narrowed_containers text[];   
 alter table rebac.watch_state add column if not exists current_at timestamptz;                         -- 0.3.0
 alter table rebac.watch_state add column if not exists watch_required boolean not null default false;  -- 0.3.0
 alter table rebac.watch_state add column if not exists current_until timestamptz;                      -- 0.4.0
+alter table rebac.principal_state add column if not exists subjects_version bigint not null default 0;  -- 0.4.0
 alter table rebac.principal_state add column if not exists digest bytea;                               -- 0.4.0
 alter table rebac.principal_state add column if not exists digest_holders text;                       -- 0.4.0
 
@@ -896,12 +902,15 @@ $$;
 -- lookup: they replace its memberships (minus pending membership revocations), and its own rows keep only what no node
 -- it reads through already holds. That subtraction only saves space; a container held both ways is still read once.
 -- `input_digest` is the daemon's SHA-256 of the lookup (`containers` and `nodes`), kept for rebac.confirm.
+-- `subjects_seen` is what rebac.begin_refresh returned: if a subject was unlinked since, this writes nothing and returns
+-- 0, and the refresh the unlink queued projects again.
 drop function if exists rebac.project(text, text, text[], text, text);
 drop function if exists rebac.project(text, text, text[], text, text, timestamptz);
 drop function if exists rebac.project(text, text, text[], text, text, timestamptz, text[]);
+drop function if exists rebac.project(text, text, text[], text, text, timestamptz, text[], bytea);
 create or replace function rebac.project(t text, p text, containers text[], token text, target text default 'live',
                                          looked_up_at timestamptz default now(), nodes text[] default null,
-                                         input_digest bytea default null)
+                                         input_digest bytea default null, subjects_seen bigint default null)
 returns integer
 language plpgsql volatile as $$
 declare
@@ -928,6 +937,11 @@ begin
       delete from rebac.readable where tenant = t and principal = p;
       delete from rebac.node_member where tenant = t and principal = p;
     end if;
+    return 0;
+  end if;
+  -- Locks the row, so an unlink still committing is waited for and then seen.
+  if subjects_seen is not null and subjects_seen is distinct from
+     (select s.subjects_version from rebac.principal_state s where s.tenant = t and s.principal = p for update) then
     return 0;
   end if;
   select coalesce(array_agg(distinct c) filter (where c not in (select rebac.pending_revoked(t, p))), '{}'),
@@ -1713,23 +1727,39 @@ language sql volatile as $$
 $$;
 
 -- Unlinking a subject from a principal (deleting or untrusting its row, or moving it) leaves what that subject was
--- granted among the principal's rows until its next lookup. So the lookup's time is forgotten, which fails the
--- principal closed at once (RB503), and it is refreshed first, fully consistent. Linking only widens what SpiceDB
--- answers, so the next refresh is soon enough. It only ever closes reads and queues work, so it runs as the owner and
--- the application that links identities needs no access to the projection.
+-- granted among the principal's rows until its next lookup. So the principal is made unavailable at once (RB503,
+-- `subject_unlinked`, whatever the freshness settings), its subjects_version moves so that a refresh already in flight
+-- stores nothing, and it is refreshed first, fully consistent. Linking only widens what SpiceDB answers, so the next
+-- refresh is soon enough. It only ever closes reads and queues work, so it runs as the owner, the application that
+-- links identities needs no access to the projection, and nobody else may run it.
 create or replace function rebac.subject_unlinked() returns trigger
 language plpgsql security definer set search_path = pg_catalog, pg_temp as $$
 begin
   if old.trusted and (tg_op = 'DELETE' or not new.trusted or (new.tenant, new.principal, new.subject)
                                                               is distinct from (old.tenant, old.principal, old.subject)) then
-    update rebac.principal_state set looked_up_at = null where tenant = old.tenant and principal = old.principal;
+    insert into rebac.principal_state (tenant, principal, state, reason, version, subjects_version)
+    values (old.tenant, old.principal, 'unavailable', 'subject_unlinked', 1, 1)
+    on conflict (tenant, principal) do update
+      set state = 'unavailable', reason = 'subject_unlinked', version = rebac.principal_state.version + 1,
+          subjects_version = rebac.principal_state.subjects_version + 1
+      where rebac.principal_state.state <> 'retired';
     perform rebac.enqueue_refresh(old.tenant, old.principal, 0::smallint, '');
   end if;
   return null;
 end $$;
+revoke all on function rebac.subject_unlinked() from public;
 drop trigger if exists rebac_subject_unlinked on rebac.subject;
 create trigger rebac_subject_unlinked after update or delete on rebac.subject
   for each row execute function rebac.subject_unlinked();
+
+-- A refresh begins: called under the principal's lock, before its subjects are read. Returns the subjects_version
+-- rebac.project must still see, and makes sure the row exists, so an unlink that commits meanwhile has a row to move.
+create or replace function rebac.begin_refresh(t text, p text) returns bigint
+language sql volatile as $$
+  insert into rebac.principal_state (tenant, principal, state) values (t, p, 'pending')
+  on conflict (tenant, principal) do nothing;
+  select subjects_version from rebac.principal_state where tenant = t and principal = p
+$$;
 
 -- Claim a relay pass: per tenant, revocations first, commit order within each, at most `per_tenant` from any one,
 -- and never a row whose relationship has an earlier row still undelivered, so no two relays reorder one
@@ -1968,39 +1998,21 @@ language sql volatile as $$
   where tenant = t and resource = res
 $$;
 
--- Re-send each delivered revocation ONCE, `settle_ms` after its delivery (and within `window_ms` of it). A grant a
--- frozen relay landed late, after the delete that followed it, is withdrawn by that re-send, because the relay's
--- ordering delivers it after every earlier row for its relationship. The daemon's leader runs it every `settle_ms`,
--- so such a grant stands for at most about twice that, not until the next sweep.
-create or replace function rebac.resend_revocations(settle_ms bigint, window_ms bigint) returns bigint
-language sql volatile as $$
-  with rq as (
-    update rebac.outbox o set synced_at = null, zedtoken = null, requeued_at = now()
-    where o.op = 'delete' and o.error is null and o.requeued_at is null
-      and o.synced_at > now() - window_ms * interval '1 millisecond'
-      and o.synced_at <= now() - settle_ms * interval '1 millisecond'
-      and exists (select 1 from rebac.view_relation v
-                  where v.resource_type = rebac.obj_type(o.resource) and v.relation = o.relation)
-      and not exists (select 1 from rebac.outbox n where n.resource = o.resource and n.relation = o.relation
-                        and n.subject = o.subject and n.seq > o.seq)
-    returning 1)
-  select count(*) from rq
-$$;
+drop function if exists rebac.resend_revocations(bigint, bigint);
 
--- The slow backstop. Claimed by one replica per interval: re-projects every principal at sweep priority. `requeue`
--- also re-sends recent revocations, for a daemon that does not run rebac.resend_revocations on its own timer (0.3).
+-- The slow backstop. Claimed by one replica per interval: re-projects every principal at sweep priority. Until 0.4 it
+-- also re-sent every recent revocation once, blind, which could undo a grant made since by someone else; Watch now
+-- re-sends only what a late write of ours undid (rebac.apply_watch). `settle_ms` and `requeue` are kept for 0.3
+-- daemons and ignored; `requeued` is always 0.
 create or replace function rebac.sweep(interval_ms bigint, settle_ms bigint, requeue boolean default true)
 returns table (requeued bigint, principals bigint)
 language plpgsql volatile as $$
-declare r bigint := 0; p bigint := 0;
+declare p bigint := 0;
 begin
   insert into rebac.sweep_claim (id, last_at) values (true, now())
   on conflict (id) do update set last_at = now()
   where rebac.sweep_claim.last_at <= now() - interval_ms * interval '1 millisecond';
   if not found then return query select 0::bigint, 0::bigint; return; end if;
-  if requeue then
-    r := rebac.resend_revocations(least(settle_ms, interval_ms), 2 * interval_ms);
-  end if;
   with everyone as (
     select tenant, principal from rebac.principal_state where state <> 'retired'
     union select tenant, principal from rebac.subject
@@ -2013,7 +2025,7 @@ begin
       due_at = least(rebac.refresh.due_at, now())
     returning 1)
   select count(*) into p from q;
-  return query select r, p;
+  return query select 0::bigint, p;
 end $$;
 
 -- How long until the sweep is due, in ms (0: now). The leader sleeps until then, or until rebac_sweep is notified.
@@ -2045,8 +2057,14 @@ $$;
 -- retries from the same position. `apply` false only counts (a shadow daemon owns no live projection).
 -- A change is OURS, and skipped, when the outbox holds the same operation on the same relationship either undelivered
 -- (the relay has it in hand; a revocation among them narrowed at its commit) or delivered at this very token.
+-- `ours` says rebacd signed the revision (its writes carry this deployment's id as transaction metadata). A signed
+-- change no outbox row recorded is a relay's write SpiceDB committed late, after another relay delivered the same row
+-- and whatever followed it. If our latest word on that relationship says otherwise (a grant landing after our
+-- revocation), it is written again, through the outbox: narrowed at commit, then relayed. A change anyone else made
+-- is never undone, whenever it was made.
+drop function if exists rebac.apply_watch(text[], text[], text[], text[], text, boolean);
 create or replace function rebac.apply_watch(ops text[], resources text[], relations text[], subjects text[],
-                                             token text, apply boolean default true)
+                                             token text, apply boolean default true, ours boolean default false)
 returns table (external integer, narrowed integer)
 language plpgsql volatile as $$
 declare
@@ -2066,6 +2084,17 @@ begin
     continue when exists (select 1 from rebac.outbox o
                           where o.resource = resources[i] and o.relation = relations[i] and o.subject = subjects[i]
                             and o.op = ops[i] and (o.synced_at is null or o.zedtoken = token));
+    if ours then
+      if apply then
+        insert into rebac.outbox (tenant, op, resource, relation, subject)
+        select o.tenant, o.op, o.resource, o.relation, o.subject from rebac.outbox o
+        where o.resource = resources[i] and o.relation = relations[i] and o.subject = subjects[i]
+          and o.origin = 'write' and o.op <> ops[i] and o.synced_at is not null and o.error is null
+          and not exists (select 1 from rebac.outbox n where n.tenant = o.tenant and n.resource = o.resource
+                            and n.relation = o.relation and n.subject = o.subject and n.seq > o.seq);
+      end if;
+      continue;
+    end if;
     if sep = '' then
       -- Ids carry no tenant: the change applies in every tenant this database knows.
       select coalesce(array_agg(x), '{}') into tenants from (

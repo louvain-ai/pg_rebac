@@ -70,7 +70,13 @@ pub struct SpiceDb {
     schema: SchemaServiceClient<Svc>,
     watch: WatchServiceClient<Svc>,
     consistency: Consistency,
+    /// Every write carries this as transaction metadata (`pg_rebac`), and Watch hands it back, so a change SpiceDB
+    /// committed for this deployment is told apart from one made by anyone else ([`SpiceDb::wrote`]).
+    writer: Option<String>,
 }
+
+/// The transaction metadata key a write is signed with.
+const WRITER_KEY: &str = "pg_rebac";
 
 /// One relationship write.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -217,7 +223,29 @@ impl SpiceDb {
             schema: SchemaServiceClient::with_interceptor(channel.clone(), bearer.clone()),
             watch: WatchServiceClient::with_interceptor(channel, bearer),
             consistency,
+            writer: None,
         })
+    }
+
+    /// Sign every write with `writer` (this deployment's `rebac.config` `deployment_id`).
+    #[must_use]
+    pub fn signed_by(mut self, writer: impl Into<String>) -> Self {
+        self.writer = Some(writer.into());
+        self
+    }
+
+    /// Whether this deployment wrote the revision a Watch message reports: its metadata carries our signature.
+    #[must_use]
+    pub fn wrote(&self, msg: &pb::WatchResponse) -> bool {
+        let signed = msg
+            .optional_transaction_metadata
+            .as_ref()
+            .and_then(|m| m.fields.get(WRITER_KEY))
+            .and_then(|v| match &v.kind {
+                Some(prost_types::value::Kind::StringValue(s)) => Some(s.as_str()),
+                _ => None,
+            });
+        self.writer.is_some() && signed == self.writer.as_deref()
     }
 
     fn consistency(&self, token: Option<&str>) -> pb::Consistency {
@@ -306,6 +334,15 @@ impl SpiceDb {
             .collect::<Result<Vec<_>, Status>>()?;
         let msg = pb::WriteRelationshipsRequest {
             updates,
+            optional_transaction_metadata: self.writer.as_ref().map(|w| prost_types::Struct {
+                fields: [(
+                    WRITER_KEY.to_string(),
+                    prost_types::Value {
+                        kind: Some(prost_types::value::Kind::StringValue(w.clone())),
+                    },
+                )]
+                .into(),
+            }),
             ..Default::default()
         };
         let mut perms = self.perms.clone();

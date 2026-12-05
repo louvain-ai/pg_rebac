@@ -70,3 +70,58 @@ select t.eq(t.set_of('bo'), '{}'::text[], 'trusting it reads narrower until the 
 select rebac.project('acme', 'bo', array['c3'], 'z10', 'live', now(), '{}', '\x32'::bytea);
 update rebac.subject set trusted = false where principal = 'bo';
 select t.raises($$select t.set_of('bo')$$, 'RB503', 'untrusting fails him closed too');
+
+-- 4. Unlinking closes reads whatever the freshness bound says: it is a state, not an age.
+update rebac.config set value = '0' where key = 'max_projection_age_ms';
+select rebac.project('acme', 'bo', array['c3'], 'z11', 'live', now(), '{}', '\x33'::bytea);
+update rebac.subject set trusted = true where principal = 'bo';
+select rebac.project('acme', 'bo', array['c3'], 'z12', 'live', now(), '{}', '\x34'::bytea);
+delete from rebac.subject where principal = 'bo';
+select t.raises($$select t.set_of('bo')$$, 'RB503', 'unlinked with the freshness bound off: still closed');
+select t.eq((select reason from rebac.principal_state where principal = 'bo'), 'subject_unlinked', 'and says why');
+update rebac.config set value = '93600000' where key = 'max_projection_age_ms';
+
+-- 5. A refresh in flight read the old subjects: it may not reopen the principal with what they granted. The daemon's
+--    order: lock the principal, rebac.begin_refresh, read its subjects, ask SpiceDB, then project with what it saw.
+insert into rebac.subject (tenant, principal, subject, trusted) values ('acme', 'bo', 'user:acme/slack_B', true);
+select rebac.project('acme', 'bo', array['c3'], 'z13', 'live', now(), '{}', '\x35'::bytea);
+select dblink_connect('refresh', t.conn());
+select dblink_exec('refresh', 'begin');
+select dblink_exec('refresh', $q$do $d$ begin perform rebac.lock_principal('acme', 'bo'); end $d$$q$);
+create table t.seen as
+select * from dblink('refresh', $q$select rebac.begin_refresh('acme', 'bo')$q$) as r(seen bigint);
+delete from rebac.subject where principal = 'bo';   -- commits while SpiceDB is asked
+select t.eq((select n from dblink('refresh', format($q$
+  select rebac.project('acme', 'bo', array['c3'], 'z14', 'live', now(), '{}', '\x35'::bytea, %s)$q$,
+  (select seen from t.seen))) as r(n integer)), 0, 'the refresh in flight writes nothing');
+select dblink_exec('refresh', 'commit');
+select dblink_disconnect('refresh');
+select t.raises($$select t.set_of('bo')$$, 'RB503', 'and the unlinked principal stays closed');
+
+-- 6. The unlink trigger runs as the owner, so nobody else may run it: a role with no right on the projection attaches
+--    it to a table of its own and deletes a row, and must not close anyone.
+do $$ begin
+  if not exists (select 1 from pg_roles where rolname = 'rebac_t_untrusted') then create role rebac_t_untrusted; end if;
+end $$;
+grant usage on schema rebac, t to rebac_t_untrusted;
+grant execute on all functions in schema t to rebac_t_untrusted;
+select rebac.project('acme', 'ana', array['c1'], 'z15', 'live', now(), '{}', '\x36'::bytea);
+set role rebac_t_untrusted;
+create temp table mine (tenant text, principal text, subject text, trusted boolean);
+select t.raises($$create trigger x after delete on mine for each row execute function rebac.subject_unlinked()$$,
+                '42501', 'it cannot attach the owner''s trigger to its own table');
+reset role;
+select t.eq(t.set_of('ana'), array['c1'], 'ana still reads');
+select t.eq((select array_agg(p.oid::regprocedure::text order by 1) from pg_proc p
+             where p.pronamespace = 'rebac'::regnamespace and p.prosecdef
+               and has_function_privilege('public', p.oid, 'execute')), null::text[],
+            'no SECURITY DEFINER function of rebac runs for PUBLIC');
+
+-- 7. And the application that links identities, with rights on rebac.subject alone, still fires it.
+insert into rebac.subject (tenant, principal, subject, trusted) values ('acme', 'cy', 'user:acme/slack_C', true);
+select rebac.project('acme', 'cy', array['c4'], 'z16', 'live', now(), '{}', '\x37'::bytea);
+grant select, delete on rebac.subject to rebac_t_untrusted;
+set role rebac_t_untrusted;
+delete from rebac.subject where principal = 'cy';
+reset role;
+select t.raises($$select t.set_of('cy')$$, 'RB503', 'an unlink by the application closes reads');

@@ -136,3 +136,32 @@ select t.raises($$ select rebac.apply_watch(array['delete'], array['container:ac
 select dblink_exec('a', 'rollback');
 select t.eq(t.set_of('kai'), array['file-3'], 'nothing half-applied');
 select t.eq((select zedtoken from rebac.watch_state where scope = 'watch_applied'), 'z14', 'the position stays');
+
+-- Withdraw ours only. A relay sends a grant, freezes, and another relay delivers the grant and then its revocation; the
+-- frozen write commits late, after both. Watch reports it signed with this deployment's id (`ours`).
+delete from rebac.outbox;
+select rebac.write('touch', 'container:acme/late', 'member', 'user:acme/lee');
+select rebac.write('delete', 'container:acme/late', 'member', 'user:acme/lee');
+select rebac.record_delivery(array(select seq from rebac.outbox order by seq limit 1), 'z20', '{}', '{}');
+select rebac.record_delivery(array(select seq from rebac.outbox order by seq desc limit 1), 'z21', '{}', '{}');
+select rebac.project('acme', 'lee', '{}', 'z21', 'live', now());
+select rebac.apply_watch(array['touch'], array['container:acme/late'], array['member'], array['user:acme/lee'],
+                         'z22', true, true);
+select t.eq((select op || ',' || origin || ',' || coalesce(synced_at::text, 'undelivered') from rebac.outbox
+             order by seq desc limit 1), 'delete,write,undelivered',
+            'our late grant: our revocation is written again, to be relayed');
+select t.eq((select count(*) from rebac.outbox where origin = 'watch')::int, 0, 'and the late grant is not taken as anyone''s');
+select rebac.project('acme', 'lee', array['late'], 'z22', 'live', now());
+select t.eq(t.set_of('lee'), '{}'::text[], 'nor restored by a refresh while the revocation is pending');
+
+-- Someone else grants the same relationship after our revocation: Watch reports it unsigned. It stands.
+select rebac.record_delivery(array(select max(seq) from rebac.outbox), 'z23', '{}', '{}');
+select rebac.apply_watch(array['touch'], array['container:acme/late'], array['member'], array['user:acme/lee'],
+                         'z24', true, false);
+select t.eq((select op || ',' || origin from rebac.outbox order by seq desc limit 1), 'touch,watch',
+            'an outside grant is applied as theirs');
+select t.eq((select count(*) from rebac.outbox where synced_at is null)::int, 0, 'and nothing of ours is re-sent');
+-- A late write of ours arriving after their grant changes nothing: our word is no longer the latest.
+select rebac.apply_watch(array['touch'], array['container:acme/late'], array['member'], array['user:acme/lee'],
+                         'z25', true, true);
+select t.eq((select count(*) from rebac.outbox where synced_at is null)::int, 0, 'their grant is never undone');

@@ -43,9 +43,8 @@ daemon ran 47 transactions against 0.3.1's 2,873 ([`examples/idle-traffic`](http
   stores only what none of its grant nodes holds. A grant node is refreshed the same way, with the set itself as the
   subject; a wildcard's node is looked up as `wildcard_probe` and kept to the containers mirrored as granted to the
   wildcard.
-- **Sweep.** Every `sweep_interval_ms` (a day) re-projects principals and grant nodes at low priority, and every
-  `sweep_settle_ms` (5 minutes) re-sends each revocation delivered since once, which withdraws a grant a frozen relay
-  landed late. It is the backstop: revocations through
+- **Sweep.** Every `sweep_interval_ms` (a day) re-projects principals and grant nodes at low priority. It is the
+  backstop: revocations through
   `rebac.write` are in force at commit, Watch applies the rest as they are delivered, and grants refresh whom they
   name. A principal whose lookup is unchanged costs one small update.
 - **Heartbeat.** A lease. The daemon asks SpiceDB every `heartbeat_ms`, and writes a beat to Postgres every third
@@ -61,6 +60,11 @@ daemon ran 47 transactions against 0.3.1's 2,873 ([`examples/idle-traffic`](http
   on its currency, renewed with the heartbeat's cadence and ended the moment the stream stops being current; a daemon
   that dies without ending it leaves it standing at most `max_staleness_ms`. An idle store's checkpoints are stored
   with the next renewal, not one transaction each.
+  A late write of the daemon's own: Watch withdraws ours only: a grant the daemon itself relayed that SpiceDB commits late, after the daemon's own revocation
+  of it (a relay that froze mid-write), is revoked again. Each write is signed with the deployment's id
+  (`rebac.config` `deployment_id`, as SpiceDB transaction metadata), and Watch hands the signature back, so this needs
+  Watch on. A grant anyone else makes, before or after the revocation, is never touched. With `watch = false` such a
+  late grant stands, as SpiceDB holds it.
   A schema change on the stream starts a closure re-check at once, and the stream reopens.
   A reopened stream replays what happened while it was down, and reads stay closed until the whole replay is applied:
   the daemon reads SpiceDB's head revision when the stream opens (a fully consistent check, read-only) and counts the
@@ -105,7 +109,7 @@ watch             = true
 | `refresh_idle_ms` | 250 | The wait after a failed refresh pass; an idle worker waits for `rebac_refresh` or the next row's due time |
 | `wake_fallback_ms` | 600000 | The longest any loop sleeps without being woken |
 | `sweep_interval_ms` | 86400000 | How often the sweep re-projects everyone; the daemon refuses to start unless it is below `max_projection_age_ms` |
-| `sweep_settle_ms` | 300000 | How old a delivered revocation must be before it is re-sent once, and how often the leader looks for one |
+| `sweep_settle_ms` | 300000 | Ignored since 0.4 (it timed a blind re-send of revocations, now removed); accepted so existing files load |
 | `closure_check_ms` | 10000 | How often the live schema is re-read for a closure change |
 | `watch_resume_max_age_ms` | 3600000 | The oldest Watch position resumed from; older restarts from head with a gap |
 | `watch_marker` | false | A reopened stream waits for a marker relationship it touches, not for the head revision |

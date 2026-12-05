@@ -68,27 +68,14 @@ select rebac.enqueue_refresh('acme', 'p2', 1::smallint, null);
 select rebac.fail_refresh('acme', 'p2', 'unavailable');
 select t.ok((select due_at > now() from rebac.refresh where principal = 'p2'), 'backed off');
 
--- The sweep: one per interval; a recent delivered revocation re-sent exactly once, after it settles.
+-- The sweep re-projects; it never re-sends a delivered revocation blind, which could undo a grant made since by someone
+-- else (Watch re-sends what a late write of ours undid: 13_watch.sql).
 delete from rebac.outbox;
 set rebac.tenant = 'acme';
 select rebac.write('delete', 'container:acme/s', 'member', 'user:acme/q');
 update rebac.outbox set synced_at = now() - interval '10 minutes';
-select t.eq((select requeued from rebac.sweep(900000, 300000)), 1::bigint, 'requeued once');
-update rebac.outbox set synced_at = now() - interval '10 minutes';
-update rebac.sweep_claim set last_at = now() - interval '1 hour';
-select t.eq((select requeued from rebac.sweep(900000, 300000)), 0::bigint, 'never twice');
-select t.eq((select requeued from rebac.sweep(900000, 300000)), 0::bigint, 'one sweep per interval');
-
--- The re-send runs on its own timer, every settle_ms, so a grant a frozen relay landed late stands for minutes, not
--- until the daily sweep.
-delete from rebac.outbox;
-select rebac.write('delete', 'container:acme/s', 'member', 'user:acme/q');
-update rebac.outbox set synced_at = now() - interval '1 minute';
-select t.eq(rebac.resend_revocations(300000, 172800000), 0::bigint, 'not before it settles');
-update rebac.outbox set synced_at = now() - interval '6 minutes';
-select t.eq(rebac.resend_revocations(300000, 172800000), 1::bigint, 're-sent once it settles, sweep or not');
-update rebac.outbox set synced_at = now() - interval '6 minutes';
-select t.eq(rebac.resend_revocations(300000, 172800000), 0::bigint, 'and never twice');
+select t.eq((select requeued from rebac.sweep(900000, 300000)), 0::bigint, 'nothing re-sent');
+select t.ok((select synced_at is not null from rebac.outbox), 'the delete stays delivered');
 
 -- Pruning keeps the latest row of every relationship (narrowing's "still held" reads it), anything undelivered or
 -- quarantined, and anything delivered recently; it deletes delivered rows a later row of the same relationship

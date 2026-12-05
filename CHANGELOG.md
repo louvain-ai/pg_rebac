@@ -39,10 +39,24 @@
   lookup. Never an over-grant.
 - **Unlinking a subject fails its principal closed at once.** Deleting or untrusting a `rebac.subject` row left what
   that subject was granted among the principal's rows until its next lookup, which the daily sweep made up to a day.
-  A trigger (`rebac.subject_unlinked`, SECURITY DEFINER) now forgets the principal's lookup time and queues its
-  refresh first, fully consistent.
-- **A grant a frozen relay landed late is withdrawn within minutes.** The leader re-sends each delivered revocation
-  once every `sweep_settle_ms` (`rebac.resend_revocations`, new), not only from the daily sweep.
+  A trigger (`rebac.subject_unlinked`) now marks the principal unavailable (`RB503`, `subject_unlinked`, whatever
+  the freshness settings) and queues its refresh first, fully consistent. A refresh already in flight, which read the
+  old subjects, stores nothing: `rebac.begin_refresh` (new) returns the principal's `subjects_version` (new), the
+  unlink moves it, and `rebac.project` (new last argument) writes only while it is unchanged. The trigger is SECURITY
+  DEFINER and revoked from `PUBLIC`, so no other role can attach it to a table of its own.
+- **Withdraw ours only.** A grant the relay sent and SpiceDB committed late, after the relay's own revocation of it
+  had been delivered (a relay that froze mid-write while another delivered both), stood. rebacd now signs every write
+  with the deployment's id (`rebac.config` `deployment_id`, new, as SpiceDB transaction metadata), and `rebac.apply_watch`
+  (new last argument `ours`) writes the revocation again when Watch reports a signed change that no outbox row
+  recorded and our latest write of that relationship says otherwise. This needs Watch on. A change anyone else makes
+  is never undone, before or after our revocation.
+
+### Removed
+
+- **The blind re-send of revocations.** The sweep re-sent every recently delivered revocation once, which could
+  delete a grant made directly in SpiceDB after it, and did not help with Watch on, where the late grant was recorded
+  as a change made elsewhere. `rebac.sweep` keeps its signature and returns `requeued = 0`; `sweep_settle_ms` is
+  accepted and ignored. With `watch = false` a grant a frozen relay landed late now stands, as SpiceDB holds it.
 
 ### Upgrading
 

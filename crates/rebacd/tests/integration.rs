@@ -654,6 +654,59 @@ async fn the_daemon_end_to_end() {
         "the relay's own write is not taken for an external one"
     );
 
+    // Withdraw ours only. A relay's grant that SpiceDB commits late, after our revocation of it, is ours (signed with
+    // this deployment's id) and is withdrawn; the same grant made by anyone else after the revocation stands.
+    sql(
+        &ctx,
+        "set rebac.tenant = 'acme'; select rebac.write('delete', 'container:acme/ours', 'member', 'user:acme/ext')",
+    )
+    .await;
+    relay::relay_once(&ctx).await.unwrap();
+    let late = [op(true, "container:acme/ours", "member", "user:acme/ext")];
+    ctx.spicedb
+        .write(&late, Duration::from_secs(2))
+        .await
+        .unwrap();
+    assert!(
+        until(
+            &ctx,
+            "select exists (select 1 from rebac.outbox where resource = 'container:acme/ours'
+               and op = 'delete' and origin = 'write' and synced_at is null)"
+        )
+        .await,
+        "Watch sees our late grant and writes our revocation again"
+    );
+    relay::relay_once(&ctx).await.unwrap();
+    project::refresh_one(&ctx, "acme", "ext", None, ctx.config.deadline())
+        .await
+        .unwrap();
+    assert!(
+        !set_of(&ctx, "acme", "ext")
+            .await
+            .contains(&"ours".to_string()),
+        "our late grant is withdrawn from SpiceDB"
+    );
+    s.write(&late, Duration::from_secs(2)).await.unwrap();
+    assert!(
+        until(
+            &ctx,
+            "select exists (select 1 from rebac.outbox where resource = 'container:acme/ours'
+               and op = 'touch' and origin = 'watch')"
+        )
+        .await,
+        "Watch applies the outside grant as theirs"
+    );
+    relay::relay_once(&ctx).await.unwrap();
+    project::refresh_one(&ctx, "acme", "ext", None, ctx.config.deadline())
+        .await
+        .unwrap();
+    assert!(
+        set_of(&ctx, "acme", "ext")
+            .await
+            .contains(&"ours".to_string()),
+        "a grant made directly in SpiceDB after our revocation stands"
+    );
+
     // A disconnect: the stream stops (the daemon restarts), a revocation is made meanwhile, and the next stream resumes
     // from the applied position and narrows it.
     stop_tx.send(true).unwrap();
@@ -1553,4 +1606,16 @@ async fn only_one_leads_for(daemons: [&Ctx; 2], hold: Duration) {
         assert_eq!(leading, 1, "exactly one of two daemons leads");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+}
+
+/// Wait up to 10 s for `q`, a boolean query, to hold.
+async fn until(ctx: &Ctx, q: &str) -> bool {
+    for _ in 0..500 {
+        let c = ctx.pool.get().await.unwrap();
+        if c.query_one(q, &[]).await.unwrap().get::<_, bool>(0) {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    false
 }
