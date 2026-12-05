@@ -59,7 +59,7 @@ pub fn parse(rev: &str) -> Option<Revision> {
         return None;
     }
     let xmax = xmin.checked_add(rel)?;
-    let mut xips = field_varints(&snap, 3)
+    let mut xips = field_varints(&snap, 3)?
         .into_iter()
         .map(|r| {
             i64::try_from(r)
@@ -181,41 +181,39 @@ fn field_bytes(buf: &[u8], want: u64) -> Option<&[u8]> {
 }
 
 /// Every varint of a repeated field, packed (one length-delimited run) or not.
-fn field_varints(buf: &[u8], want: u64) -> Vec<u64> {
+/// Every value of a repeated varint field, packed or not; None when the message is malformed (a value cut short, a
+/// length past the end, an unknown wire type), so that a damaged token is never read as one with fewer in-progress
+/// transactions.
+fn field_varints(buf: &[u8], want: u64) -> Option<Vec<u64>> {
     let mut out = vec![];
     let mut pos = 0;
     while pos < buf.len() {
-        let Some(key) = varint(buf, &mut pos) else {
-            break;
-        };
+        let key = varint(buf, &mut pos)?;
         match key & 7 {
-            0 => match varint(buf, &mut pos) {
-                Some(v) if key >> 3 == want => out.push(v),
-                Some(_) => {}
-                None => break,
-            },
-            2 => {
-                let Some(len) = varint(buf, &mut pos).and_then(|l| usize::try_from(l).ok()) else {
-                    break;
-                };
-                let end = pos.saturating_add(len).min(buf.len());
+            0 => {
+                let v = varint(buf, &mut pos)?;
                 if key >> 3 == want {
-                    let mut p = pos;
-                    while p < end {
-                        match varint(&buf[..end], &mut p) {
-                            Some(v) => out.push(v),
-                            None => break,
-                        }
+                    out.push(v);
+                }
+            }
+            2 => {
+                let len = usize::try_from(varint(buf, &mut pos)?).ok()?;
+                let end = pos.checked_add(len)?;
+                let run = buf.get(pos..end)?;
+                if key >> 3 == want {
+                    let mut p = 0;
+                    while p < run.len() {
+                        out.push(varint(run, &mut p)?);
                     }
                 }
                 pos = end;
             }
-            1 => pos = pos.saturating_add(8),
-            5 => pos = pos.saturating_add(4),
-            _ => break,
+            1 => pos = pos.checked_add(8).filter(|&p| p <= buf.len())?,
+            5 => pos = pos.checked_add(4).filter(|&p| p <= buf.len())?,
+            _ => return None,
         }
     }
-    out
+    Some(out)
 }
 
 fn field_varint(buf: &[u8], want: u64) -> Option<u64> {
@@ -249,6 +247,24 @@ mod tests {
     const PG_HEAD: &str = "COIe"; // xmin 3938
     const PG_THROUGH_OLD: &str = "COEeIOAeKKiU3pDnw8b1GA=="; // xmin 3937, txid 3936
     const PG_THROUGH_NEW: &str = "COIeIOEeKNjIzZznw8b1GA=="; // xmin 3938, txid 3937
+
+    #[test]
+    fn a_damaged_snapshot_is_unreadable_not_shorter() {
+        let rev = |b: &[u8]| parse(&STANDARD.encode(b));
+        // xmin 3938, in-progress transactions packed in field 3 as offsets from xmin.
+        assert_eq!(
+            rev(&[0x08, 0xe2, 0x1e, 0x1a, 0x02, 0x01, 0x02]),
+            Some(Revision::Snapshot {
+                xmin: 3938,
+                xmax: 3938,
+                xips: vec![3939, 3940]
+            })
+        );
+        // The run claims three bytes and has two; a value in it is cut short; a fixed64 field runs past the end.
+        assert_eq!(rev(&[0x08, 0xe2, 0x1e, 0x1a, 0x03, 0x01, 0x02]), None);
+        assert_eq!(rev(&[0x08, 0xe2, 0x1e, 0x1a, 0x02, 0x01, 0x80]), None);
+        assert_eq!(rev(&[0x08, 0xe2, 0x1e, 0x19, 0x01, 0x02]), None);
+    }
 
     #[test]
     fn memory_tokens_order_as_numbers() {
