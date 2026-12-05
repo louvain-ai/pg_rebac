@@ -1,6 +1,6 @@
 {
   "name": "pg-rebac",
-  "version": "0.3.1",
+  "version": "0.4.0",
   "description": "pg_rebac's SQL, bundled for Node: SpiceDB (Zanzibar) permissions enforced inside the Postgres query plan, so vector and full-text search return only rows a user may read",
   "license": "Apache-2.0",
   "type": "module",
