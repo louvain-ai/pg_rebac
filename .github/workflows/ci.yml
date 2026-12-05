@@ -99,9 +99,9 @@ jobs:
       # repeated to catch a regression that only loses sometimes.
       - name: revocation vs refresh races, 20 rounds
         run: for i in $(seq 20); do tests/sql/run.sh '0[69]_*' && tests/sql/run.sh '1[39]_*' || exit 1; done
-      # The upgrade from the last release: its SQL, projected as it did, then this commit's applied twice.
-      - name: upgrade from 0.2.0 and from 0.2.1
-        run: tests/upgrade/run.sh 0.2.0 && tests/upgrade/run.sh 0.2.1
+      # The upgrade from each release: its SQL, projected as it did, then this commit's applied twice.
+      - name: upgrade from every release since 0.2.0
+        run: for v in 0.2.0 0.2.1 0.3.0 0.3.1 0.4.0; do tests/upgrade/run.sh "$v" || exit 1; done
 
   # Through a pooler: PgBouncer in transaction mode with one server connection, so every client shares a backend. A
   # session SET leaks and SET LOCAL does not; a fenced read, a revocation at commit and set_principal work through it.

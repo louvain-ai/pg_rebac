@@ -20,9 +20,12 @@ select t.eq(t.set_of('bo'), '{}'::text[], 'a set grant removed narrows 0.2''s ro
 update rebac.outbox set synced_at = now(), zedtoken = 'z1' where synced_at is null;
 select rebac.project('acme', 'cy', array['x'], 'z1', 'live', now());
 select t.eq(t.set_of('cy'), array['x'], 'project with 0.2''s arguments');
--- 0.2 did not mirror a via grant to a set (nor a wildcard grant): the install asks rebacd to re-read every tenant's
--- relationships once. Removing the grant itself narrows every holder of what it reaches without the mirror.
-select t.ok(exists (select 1 from rebac.config where key = 'remirror_pending'), 'the upgrade asks rebacd to re-mirror');
+-- 0.2 did not mirror a via grant to a set (nor a wildcard grant): an upgrade from it asks rebacd to re-read every
+-- tenant's relationships once; 0.3 mirrored both, so an upgrade from it does not. Removing the grant itself narrows
+-- every holder of what it reaches without the mirror.
+select :'from' like '0.2.%' as from_0_2 \gset
+select t.eq(exists (select 1 from rebac.config where key = 'remirror_pending'), :'from_0_2'::boolean,
+            'the upgrade asks rebacd to re-mirror exactly when the release did not mirror');
 begin;
 select rebac.write('delete', 'workspace:acme/w1', 'admin', 'group:acme/ops#member');
 select rebac.narrow_pending();   -- what the commit would do, so the next check can roll it back

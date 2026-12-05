@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# The upgrade from a 0.2 release: install its SQL (tests/upgrade/releases/, each exactly the release's sql/rebac.sql),
-# project principals as 0.2 did (every grant expanded per principal), then re-run this checkout's sql/rebac.sql twice
-# and check that, before any refresh, every read is the same and every revocation is still in force at commit.
+# The upgrade from a release: install its SQL (tests/upgrade/releases/, each exactly the release's sql/rebac.sql),
+# project principals (every grant expanded per principal, as 0.2 did and 0.3 still accepts), then re-run this
+# checkout's sql/rebac.sql twice and check that, before any refresh, every read is the same and every revocation is
+# still in force at commit.
 #   REBAC_TEST_URL=postgres://user:pass@host:port tests/upgrade/run.sh [version]   (default 0.2.1)
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -15,6 +16,6 @@ old="$here/releases/rebac-$from.sql"
 trap 'psql "$base/postgres" -qAt -c "drop database if exists $db with (force)" >/dev/null' EXIT
 psql "$base/postgres" -qAt -c "create database $db" >/dev/null
 psql -v ON_ERROR_STOP=1 -qAt "$base/$db" -f "$old" -f "$root/tests/sql/_helpers.sql" -f "$here/before.sql" >/dev/null
-psql -v ON_ERROR_STOP=1 -qAt "$base/$db" -f "$root/sql/rebac.sql" -f "$root/sql/rebac.sql" -f "$root/tests/sql/_helpers.sql" \
-  -f "$here/after.sql" >/dev/null
+psql -v ON_ERROR_STOP=1 -v from="$from" -qAt "$base/$db" -f "$root/sql/rebac.sql" -f "$root/sql/rebac.sql" \
+  -f "$root/tests/sql/_helpers.sql" -f "$here/after.sql" >/dev/null
 echo "ok   upgrade from $from"
