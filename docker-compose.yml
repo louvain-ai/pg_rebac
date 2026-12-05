@@ -1,13 +1,19 @@
 # The test stack: Postgres with pgvector, and SpiceDB in memory. Loopback only; the key guards nothing.
 #   docker compose up -d --wait
 #   REBAC_IT=1 cargo test -p rebacd --test integration
+# A second SpiceDB on the Postgres datastore, whose revisions are only partly ordered (profile postgres-datastore):
+#   docker compose --profile postgres-datastore up -d --wait
+#   REBAC_IT=1 REBAC_IT_SPICEDB=http://127.0.0.1:50062 \
+#     REBAC_IT_SPICEDB_DB=postgres://postgres:rebac@127.0.0.1:55433/spicedb cargo test -p rebacd
 services:
   postgres:
     image: pgvector/pgvector:pg17
     environment:
       POSTGRES_PASSWORD: rebac
     ports: ["127.0.0.1:55433:5432"]
-    command: ["postgres", "-c", "fsync=off", "-c", "synchronous_commit=off", "-c", "max_connections=200"]
+    # track_commit_timestamp: SpiceDB's Postgres datastore needs it for Watch.
+    command: ["postgres", "-c", "fsync=off", "-c", "synchronous_commit=off", "-c", "max_connections=200",
+              "-c", "track_commit_timestamp=on"]
     healthcheck:
       test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres"]
       interval: 1s
@@ -20,3 +26,31 @@ services:
       test: ["CMD", "grpc_health_probe", "-addr=:50051"]
       interval: 1s
       retries: 30
+  spicedb-pg-db:
+    profiles: [postgres-datastore]
+    image: pgvector/pgvector:pg17
+    command: ["sh", "-c", "psql postgres://postgres:rebac@postgres:5432/postgres -tc \"select 1 from pg_database where datname = 'spicedb'\" | grep -q 1 || psql postgres://postgres:rebac@postgres:5432/postgres -c 'create database spicedb'"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+  spicedb-pg-migrate:
+    profiles: [postgres-datastore]
+    image: authzed/spicedb:v1.56.2
+    command: ["migrate", "head", "--datastore-engine", "postgres",
+              "--datastore-conn-uri", "postgres://postgres:rebac@postgres:5432/spicedb?sslmode=disable"]
+    depends_on:
+      spicedb-pg-db:
+        condition: service_completed_successfully
+  spicedb-pg:
+    profiles: [postgres-datastore]
+    image: authzed/spicedb:v1.56.2
+    command: ["serve", "--grpc-preshared-key", "rebac-test-key", "--datastore-engine", "postgres",
+              "--datastore-conn-uri", "postgres://postgres:rebac@postgres:5432/spicedb?sslmode=disable"]
+    ports: ["127.0.0.1:50062:50051"]
+    healthcheck:
+      test: ["CMD", "grpc_health_probe", "-addr=:50051"]
+      interval: 1s
+      retries: 30
+    depends_on:
+      spicedb-pg-migrate:
+        condition: service_completed_successfully

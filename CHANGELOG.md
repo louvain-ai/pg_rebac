@@ -32,6 +32,12 @@
 
 ### Fixed
 
+- **Postgres datastore revisions are compared as SpiceDB compares them**, by what each snapshot has seen settle, so a
+  transaction left open in SpiceDB's database (a backup, a report) no longer makes the Watch catch-up wait for it to
+  end. The Watch marker is deleted before it is touched: SpiceDB reports no update for a touch of a relationship it
+  already holds. The test stack gains a SpiceDB on the Postgres datastore (`docker compose --profile
+  postgres-datastore`), and the integration and oracle tests run against both.
+
 - **A Watch lease no longer outlives its stream's currency.** A new leader, or a daemon restarted, ends any lease still
   standing as its stream opens (`rebac.watch_opening`, new), so reads are judged by the grace during the replay, as
   documented. `rebac.watch_lost` takes the last moment the daemon knew the stream was current and dates currency to

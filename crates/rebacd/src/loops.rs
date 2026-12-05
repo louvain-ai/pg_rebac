@@ -528,9 +528,10 @@ async fn catch_up_target(ctx: &Ctx) -> anyhow::Result<CatchUp> {
 /// prefix, so it maps to nobody (G5); the loop also drops it before `rebac.apply_watch` sees it.
 pub const WATCH_MARKER: &str = "__rebac_watch_marker";
 
-/// Touch `<resource_type>:__rebac_watch_marker#<a direct relation>@<default subject type>:__rebac_watch_marker`
-/// and return the token SpiceDB wrote it at. A TOUCH of an unchanged relationship still writes a revision, and Watch
-/// reports it.
+/// Write `<resource_type>:__rebac_watch_marker#<a direct relation>@<default subject type>:__rebac_watch_marker` and
+/// return the token SpiceDB wrote it at, a revision the Watch stream delivers. It is deleted first: SpiceDB reports no
+/// update for a TOUCH of a relationship it already holds (v1.56.2, both datastores), so only a touch that creates it is
+/// an event.
 async fn write_marker(ctx: &Ctx) -> anyhow::Result<String> {
     let p = &ctx.projection;
     let rel: Option<String> = ctx
@@ -549,12 +550,16 @@ async fn write_marker(ctx: &Ctx) -> anyhow::Result<String> {
             p.resource_type
         )
     })?;
-    let op = crate::spicedb::TupleOp {
-        touch: true,
+    let mut op = crate::spicedb::TupleOp {
+        touch: false,
         resource: format!("{}:{WATCH_MARKER}", p.resource_type),
         relation: rel.clone(),
         subject: format!("{}:{WATCH_MARKER}", p.default_subject_type()),
     };
+    ctx.spicedb
+        .write(&[op.clone()], ctx.config.deadline())
+        .await?;
+    op.touch = true;
     ctx.spicedb
         .write(&[op], ctx.config.deadline())
         .await

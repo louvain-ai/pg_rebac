@@ -790,8 +790,9 @@ async fn the_daemon_end_to_end() {
         "a stream reopened on an idle store is current at once: its stored position is the head"
     );
     eprintln!("idle reopen current after {:?}", reopened.elapsed());
-    // Current because the stored position reached the head, not because time passed: they are the same revision.
-    {
+    // Current because the stored position reached the head, not because time passed: they are the same revision. On the
+    // Postgres datastore a revision moves with every transaction on its server, so no store there is idle.
+    if std::env::var("REBAC_IT_SPICEDB_DB").is_err() {
         let c = ctx.pool.get().await.unwrap();
         let pos: String = c
             .query_one(

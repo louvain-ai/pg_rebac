@@ -6,10 +6,12 @@
 //!
 //! - a DECIMAL (`1795557137917555507`, or `1795557137917555507.0000000001`): the in-memory datastore, and the shape
 //!   MySQL, CockroachDB and Spanner write. Ordered as numbers.
-//! - base64 of a Postgres snapshot (`xmin` field 1, `relative_xmax` field 2, the in-progress list after): the Postgres
-//!   datastore. A snapshot S has seen every transaction that a head snapshot H had seen once `S.xmin >= H.xmax`: every
-//!   transaction below S.xmin has finished, and every one H had seen is below H.xmax. That is conservative (S may have
-//!   seen them all a little earlier) and sound.
+//! - base64 of a Postgres snapshot (`impl.v1.PostgresRevision`: `xmin` field 1, `relative_xmax` field 2, the
+//!   in-progress list `relative_xips` field 3, each relative to xmin): the Postgres datastore. Snapshots are only partly
+//!   ordered. S covers H when H knows the outcome of no transaction S does not: none of S's in-progress transactions
+//!   is settled in H, and every transaction in `[S.xmax, H.xmax)` is in progress in H. That is SpiceDB's own comparison
+//!   (`pgSnapshot.otherHasMoreInfo`, `internal/datastore/postgres/snapshot.go`), so two revisions SpiceDB orders are
+//!   ordered here, and two it calls concurrent are neither covering the other.
 //!
 //! Anything else is incomparable, and the caller must not treat the stream as caught up on a guess.
 
@@ -20,8 +22,12 @@ use std::cmp::Ordering;
 pub enum Revision {
     /// The integer part and the fractional digits (trailing zeros removed), both without leading signs.
     Decimal(String, String),
-    /// A Postgres snapshot's bounds.
-    Snapshot { xmin: u64, xmax: u64 },
+    /// A Postgres snapshot: its bounds and its in-progress transactions, sorted.
+    Snapshot {
+        xmin: u64,
+        xmax: u64,
+        xips: Vec<u64>,
+    },
 }
 
 /// The revision a ZedToken names, or None for a token this module cannot read.
@@ -53,7 +59,16 @@ pub fn parse(rev: &str) -> Option<Revision> {
         return None;
     }
     let xmax = xmin.checked_add(rel)?;
-    Some(Revision::Snapshot { xmin, xmax })
+    let mut xips = field_varints(&snap, 3)
+        .into_iter()
+        .map(|r| {
+            i64::try_from(r)
+                .ok()
+                .and_then(|r| xmin.checked_add_signed(r))
+        })
+        .collect::<Option<Vec<u64>>>()?;
+    xips.sort_unstable();
+    Some(Revision::Snapshot { xmin, xmax, xips })
 }
 
 /// Whether a stream at `through` has delivered everything up to `head`: Some(true) or Some(false), or None when the
@@ -69,9 +84,40 @@ pub fn covers(through: &Revision, head: &Revision) -> Option<bool> {
                 .then_with(|| tf.cmp(hf));
             Some(ord != Ordering::Less)
         }
-        (Revision::Snapshot { xmin, .. }, Revision::Snapshot { xmax, .. }) => Some(xmin >= xmax),
+        (Revision::Snapshot { .. }, Revision::Snapshot { .. }) => Some(!knows_more(through, head)),
         _ => None,
     }
+}
+
+/// Whether snapshot `other` knows the outcome of a transaction `s` does not (SpiceDB's `otherHasMoreInfo`).
+fn knows_more(s: &Revision, other: &Revision) -> bool {
+    let (
+        Revision::Snapshot {
+            xmax: s_xmax,
+            xips: s_xips,
+            ..
+        },
+        Revision::Snapshot {
+            xmin: o_xmin,
+            xmax: o_xmax,
+            xips: o_xips,
+        },
+    ) = (s, other)
+    else {
+        return false;
+    };
+    let settled = |t: u64| t < *o_xmin || (t < *o_xmax && o_xips.binary_search(&t).is_err());
+    if s_xips.iter().any(|&t| settled(t)) {
+        return true;
+    }
+    if o_xmax > s_xmax {
+        let in_progress = o_xips
+            .iter()
+            .filter(|&&t| t >= *s_xmax && t < *o_xmax)
+            .count() as u64;
+        return in_progress < o_xmax - s_xmax;
+    }
+    false
 }
 
 /// The varint at `buf[*pos..]`, advancing `pos` past it.
@@ -134,6 +180,44 @@ fn field_bytes(buf: &[u8], want: u64) -> Option<&[u8]> {
     })
 }
 
+/// Every varint of a repeated field, packed (one length-delimited run) or not.
+fn field_varints(buf: &[u8], want: u64) -> Vec<u64> {
+    let mut out = vec![];
+    let mut pos = 0;
+    while pos < buf.len() {
+        let Some(key) = varint(buf, &mut pos) else {
+            break;
+        };
+        match key & 7 {
+            0 => match varint(buf, &mut pos) {
+                Some(v) if key >> 3 == want => out.push(v),
+                Some(_) => {}
+                None => break,
+            },
+            2 => {
+                let Some(len) = varint(buf, &mut pos).and_then(|l| usize::try_from(l).ok()) else {
+                    break;
+                };
+                let end = pos.saturating_add(len).min(buf.len());
+                if key >> 3 == want {
+                    let mut p = pos;
+                    while p < end {
+                        match varint(&buf[..end], &mut p) {
+                            Some(v) => out.push(v),
+                            None => break,
+                        }
+                    }
+                }
+                pos = end;
+            }
+            1 => pos = pos.saturating_add(8),
+            5 => pos = pos.saturating_add(4),
+            _ => break,
+        }
+    }
+    out
+}
+
 fn field_varint(buf: &[u8], want: u64) -> Option<u64> {
     field(buf, want, |v| match v {
         Value::Varint(n) => Some(n),
@@ -187,13 +271,14 @@ mod tests {
     }
 
     #[test]
-    fn postgres_snapshots_compare_by_xmin_against_xmax() {
+    fn postgres_snapshots_compare_by_what_each_has_seen_settle() {
         let head = of_token(&tok(PG_HEAD)).unwrap();
         assert_eq!(
             head,
             Revision::Snapshot {
                 xmin: 3938,
-                xmax: 3938
+                xmax: 3938,
+                xips: vec![]
             }
         );
         assert_eq!(
@@ -204,16 +289,19 @@ mod tests {
             covers(&of_token(&tok(PG_THROUGH_NEW)).unwrap(), &head),
             Some(true)
         );
-        // A head with transactions in flight (relative_xmax 5) is covered only once all of them have finished.
+        // A head that has seen 101 to 104 settle, with 100 still in flight, is covered only by a snapshot that has
+        // seen them too.
         let busy = Revision::Snapshot {
             xmin: 100,
             xmax: 105,
+            xips: vec![100],
         };
         assert_eq!(
             covers(
                 &Revision::Snapshot {
                     xmin: 104,
-                    xmax: 104
+                    xmax: 104,
+                    xips: vec![]
                 },
                 &busy
             ),
@@ -223,12 +311,41 @@ mod tests {
             covers(
                 &Revision::Snapshot {
                     xmin: 105,
-                    xmax: 105
+                    xmax: 105,
+                    xips: vec![]
                 },
                 &busy
             ),
             Some(true)
         );
+    }
+
+    /// A transaction left open in SpiceDB's Postgres (939) holds xmin: two consecutive writes still order, by what
+    /// each knows, as SpiceDB orders them; two that each settled a transaction the other did not are concurrent.
+    #[test]
+    fn postgres_snapshots_order_past_an_open_transaction() {
+        let snap = |xmax, xips: &[u64]| Revision::Snapshot {
+            xmin: 939,
+            xmax,
+            xips: xips.to_vec(),
+        };
+        let (first, second) = (snap(944, &[939]), snap(945, &[939]));
+        assert_eq!(
+            covers(&second, &first),
+            Some(true),
+            "the later write knows 944"
+        );
+        assert_eq!(covers(&first, &second), Some(false));
+        let (a, b) = (snap(945, &[939, 941]), snap(945, &[939, 942]));
+        assert_eq!(
+            (covers(&a, &b), covers(&b, &a)),
+            (Some(false), Some(false)),
+            "concurrent"
+        );
+        // Read back from bytes: xmin 939, relative_xmax 6, relative_xips [0] packed.
+        let rev =
+            parse(&STANDARD.encode([0x08, 0xab, 0x07, 0x10, 0x06, 0x1a, 0x01, 0x00])).unwrap();
+        assert_eq!(rev, snap(945, &[939]));
     }
 
     #[test]
