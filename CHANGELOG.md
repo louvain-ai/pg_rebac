@@ -32,6 +32,8 @@
 
 ### Added
 
+- **SpiceDB reads at a chosen revision** (`spicedb::At`: the configured consistency, exactly a token's revision, or
+  the latest), through `lookup_resources_at` and `read_matching`.
 - **`rebacd run` refuses a daemon role whose connection limit is too small** for every running daemon
   (`refresh_concurrency + 8` connections each) and a build or verify beside them (4), and names the limit it needs.
   Too small, the limit failed later and quietly: a pool could not grow, or a scheduled verify could not connect.

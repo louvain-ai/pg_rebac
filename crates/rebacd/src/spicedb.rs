@@ -78,6 +78,17 @@ pub struct SpiceDb {
 /// The transaction metadata key a write is signed with.
 const WRITER_KEY: &str = "pg_rebac";
 
+/// The revision a read is answered at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum At<'a> {
+    /// The configured consistency: at least as fresh as this token, when there is one.
+    Configured(Option<&'a str>),
+    /// Exactly the revision this token names, so the answer can be compared with something read at that revision.
+    Exactly(&'a str),
+    /// SpiceDB's latest (fully consistent).
+    Latest,
+}
+
 /// One relationship write.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TupleOp {
@@ -87,7 +98,8 @@ pub struct TupleOp {
     pub subject: String,
 }
 
-fn object(r: &str) -> Result<pb::ObjectReference, Status> {
+/// `type:id`, as SpiceDB's object reference.
+pub fn object(r: &str) -> Result<pb::ObjectReference, Status> {
     let (t, id) = r
         .split_once(':')
         .ok_or_else(|| Status::invalid_argument("not a type:id reference"))?;
@@ -97,7 +109,8 @@ fn object(r: &str) -> Result<pb::ObjectReference, Status> {
     })
 }
 
-fn subject(r: &str) -> Result<pb::SubjectReference, Status> {
+/// `type:id` or `type:id#relation`, as SpiceDB's subject reference.
+pub fn subject(r: &str) -> Result<pb::SubjectReference, Status> {
     let (obj, rel) = match r.split_once('#') {
         Some((o, rel)) => (o, rel.to_string()),
         None => (r, String::new()),
@@ -248,14 +261,16 @@ impl SpiceDb {
         self.writer.is_some() && signed == self.writer.as_deref()
     }
 
-    fn consistency(&self, token: Option<&str>) -> pb::Consistency {
+    fn consistency(&self, at: At) -> pb::Consistency {
         use pb::consistency::Requirement;
-        let req = match (self.consistency, token) {
-            (Consistency::AtLeastAsFresh, Some(t)) if !t.is_empty() => {
-                Requirement::AtLeastAsFresh(pb::ZedToken {
-                    token: t.to_string(),
-                })
+        let token = |t: &str| pb::ZedToken {
+            token: t.to_string(),
+        };
+        let req = match (at, self.consistency) {
+            (At::Configured(Some(t)), Consistency::AtLeastAsFresh) if !t.is_empty() => {
+                Requirement::AtLeastAsFresh(token(t))
             }
+            (At::Exactly(t), _) => Requirement::AtExactSnapshot(token(t)),
             _ => Requirement::FullyConsistent(true),
         };
         pb::Consistency {
@@ -363,8 +378,27 @@ impl SpiceDb {
         token: Option<&str>,
         deadline: Duration,
     ) -> Result<Vec<String>, Status> {
+        self.lookup_resources_at(
+            resource_type,
+            permission,
+            subject_ref,
+            At::Configured(token),
+            deadline,
+        )
+        .await
+    }
+
+    /// [`SpiceDb::lookup_resources`] at the revision `at` names.
+    pub async fn lookup_resources_at(
+        &self,
+        resource_type: &str,
+        permission: &str,
+        subject_ref: &str,
+        at: At<'_>,
+        deadline: Duration,
+    ) -> Result<Vec<String>, Status> {
         let msg = pb::LookupResourcesRequest {
-            consistency: Some(self.consistency(token)),
+            consistency: Some(self.consistency(at)),
             resource_object_type: resource_type.into(),
             permission: permission.into(),
             subject: Some(subject(subject_ref)?),
@@ -401,7 +435,7 @@ impl SpiceDb {
         deadline: Duration,
     ) -> Result<Vec<String>, Status> {
         let msg = pb::LookupSubjectsRequest {
-            consistency: Some(self.consistency(token)),
+            consistency: Some(self.consistency(At::Configured(token))),
             resource: Some(object(resource)?),
             permission: permission.into(),
             subject_object_type: subject_type.into(),
@@ -438,16 +472,28 @@ impl SpiceDb {
         id_prefix: &str,
         deadline: Duration,
     ) -> Result<Vec<pb::Relationship>, Status> {
+        let filter = pb::RelationshipFilter {
+            resource_type: resource_type.into(),
+            optional_resource_id_prefix: id_prefix.into(),
+            ..Default::default()
+        };
+        self.read_matching(&filter, At::Configured(None), deadline)
+            .await
+    }
+
+    /// Page through every relationship `filter` matches, at the revision `at` names.
+    pub async fn read_matching(
+        &self,
+        filter: &pb::RelationshipFilter,
+        at: At<'_>,
+        deadline: Duration,
+    ) -> Result<Vec<pb::Relationship>, Status> {
         let mut out = Vec::new();
         let mut cursor: Option<pb::Cursor> = None;
         loop {
             let msg = pb::ReadRelationshipsRequest {
-                consistency: Some(self.consistency(None)),
-                relationship_filter: Some(pb::RelationshipFilter {
-                    resource_type: resource_type.into(),
-                    optional_resource_id_prefix: id_prefix.into(),
-                    ..Default::default()
-                }),
+                consistency: Some(self.consistency(at)),
+                relationship_filter: Some(filter.clone()),
                 optional_limit: PAGE,
                 optional_cursor: cursor.take(),
             };
