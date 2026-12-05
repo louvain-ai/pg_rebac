@@ -22,8 +22,9 @@ pub const DEFER_SETTLE_MS: i64 = 10 * 60_000;
 /// What became of a delivery.
 #[derive(Debug, Default)]
 pub struct Delivered {
-    /// The token SpiceDB wrote the last accepted write at.
-    pub token: Option<String>,
+    /// The rows SpiceDB accepted, each group with the token of the one write it went in, so `outbox.zedtoken` is the
+    /// revision the row's own change was written at, the one Watch reports it at.
+    pub written: Vec<(Vec<i64>, Option<String>)>,
     /// Rows SpiceDB refuses on their own, with the reason.
     pub quarantined: Vec<(i64, String)>,
     /// Rows naming a relation SpiceDB lacks, young enough to try again (`Refusal::Defer`).
@@ -32,7 +33,7 @@ pub struct Delivered {
 
 impl Delivered {
     fn absorb(&mut self, later: Delivered) {
-        self.token = later.token.or(self.token.take());
+        self.written.extend(later.written);
         self.quarantined.extend(later.quarantined);
         self.deferred.extend(later.deferred);
     }
@@ -52,7 +53,8 @@ pub async fn deliver_isolating(ctx: &Ctx, rows: &[Row]) -> Result<Delivered, Sta
         .await
     {
         Ok(token) => {
-            out.token = token;
+            out.written
+                .push((rows.iter().map(|r| r.seq).collect(), token));
             return Ok(out);
         }
         Err(e) if may_be_one_tuple(&e) => {}
@@ -60,7 +62,7 @@ pub async fn deliver_isolating(ctx: &Ctx, rows: &[Row]) -> Result<Delivered, Sta
     }
     for r in rows {
         match ctx.spicedb.write([&r.op], ctx.config.deadline()).await {
-            Ok(token) => out.token = token.or(out.token.take()),
+            Ok(token) => out.written.push((vec![r.seq], token)),
             Err(e) => match refusal(&e) {
                 Refusal::Outage => return Err(e),
                 Refusal::Defer if r.age_ms <= DEFER_SETTLE_MS => out.deferred.push(r.seq),
@@ -151,7 +153,6 @@ pub async fn relay_once(ctx: &Ctx) -> anyhow::Result<usize> {
         .get(0);
 
     let claimed = rows.len();
-    let seqs: Vec<i64> = rows.iter().map(|r| r.seq).collect();
     let mut out = Delivered::default();
     let deliver_by = tokio::time::Instant::now()
         + std::time::Duration::from_millis(c.relay_statement_timeout_ms);
@@ -172,18 +173,26 @@ pub async fn relay_once(ctx: &Ctx) -> anyhow::Result<usize> {
         }
     }
     let Delivered {
-        token,
+        written,
         quarantined,
         deferred,
     } = out;
     let (rs, reasons): (Vec<i64>, Vec<String>) = quarantined.into_iter().unzip();
-    let settled: HashSet<i64> = rs.iter().chain(&deferred).copied().collect();
-    let delivered: Vec<i64> = seqs.into_iter().filter(|s| !settled.contains(s)).collect();
-    tx.query_one(
-        "select rebac.record_delivery($1, $2, $3, $4)",
-        &[&delivered, &token, &rs, &reasons],
-    )
-    .await?;
+    let (none, nothing): (Vec<i64>, Vec<String>) = (vec![], vec![]);
+    if !rs.is_empty() {
+        tx.query_one(
+            "select rebac.record_delivery($1, $2, $3, $4)",
+            &[&none, &None::<String>, &rs, &reasons],
+        )
+        .await?;
+    }
+    for (delivered, token) in &written {
+        tx.query_one(
+            "select rebac.record_delivery($1, $2, $3, $4)",
+            &[delivered, token, &none, &nothing],
+        )
+        .await?;
+    }
     tx.commit().await?;
     if !rs.is_empty() {
         tracing::error!(
