@@ -32,6 +32,11 @@
 
 ### Fixed
 
+- **A Watch lease no longer outlives its stream's currency.** A new leader, or a daemon restarted, ends any lease still
+  standing as its stream opens (`rebac.watch_opening`, new), so reads are judged by the grace during the replay, as
+  documented. `rebac.watch_lost` takes the last moment the daemon knew the stream was current and dates currency to
+  it, not to when the drop was noticed; called with no argument (a 0.3 daemon), it moves nothing.
+
 - **`rebac.confirm` could keep a set narrower than SpiceDB.** A grant node refreshed between a member's subtraction
   against it and the member's stored versions, or a wildcard node cut to a mirror that later grew, left a digest that
   confirmed the narrower set until a holder's version moved. `rebac.project` now reads the nodes' versions in the

@@ -350,15 +350,34 @@ pub async fn watch_loop(ctx: Arc<Ctx>, mut stop: watch::Receiver<bool>) {
     tracing::debug!("watch_loop stopped");
 }
 
-/// The stream is no longer current: end its lease now rather than let it run out (`rebac.watch_lost`). Fenced, so a
-/// daemon that lost the leader lock never ends its successor's lease; if Postgres cannot be reached the lease runs out
-/// on its own.
+/// The stream is no longer current: end its lease now rather than let it run out (`rebac.watch_lost`), dating
+/// currency to the last moment this daemon knew it. Fenced, so a daemon that lost the leader lock never ends its
+/// successor's lease; if Postgres cannot be reached the lease runs out on its own.
 async fn end_currency(ctx: &Ctx) {
     if ctx.config.mode != Mode::Live {
         return;
     }
-    if let Err(e) = crate::leader::fenced_execute(ctx, "select rebac.watch_lost()", &[]).await {
+    let since_ms: Option<f64> = ctx
+        .watch_current_at
+        .lock()
+        .ok()
+        .and_then(|mut at| at.take())
+        .map(|at| at.elapsed().as_secs_f64() * 1000.0);
+    if let Err(e) = crate::leader::fenced_execute(
+        ctx,
+        "select rebac.watch_lost(now() - $1 * interval '1 millisecond')",
+        &[&since_ms],
+    )
+    .await
+    {
         tracing::debug!(error = %crate::logs::kind_of(&e), "could not end the Watch lease; it runs out on its own");
+    }
+}
+
+/// The stream was current at `at`, as far as this daemon knows.
+fn known_current(ctx: &Ctx, at: std::time::Instant) {
+    if let Ok(mut known) = ctx.watch_current_at.lock() {
+        *known = Some(known.map_or(at, |k| k.max(at)));
     }
 }
 
@@ -462,6 +481,7 @@ async fn head_token(ctx: &Ctx) -> anyhow::Result<String> {
 /// it may still be in flight.
 async fn mark_caught_up(ctx: &Ctx, opened: std::time::Instant) -> anyhow::Result<()> {
     ctx.watch_current.store(true, Ordering::SeqCst);
+    known_current(ctx, opened);
     let since_ms = opened.elapsed().as_secs_f64() * 1000.0;
     crate::leader::fenced_execute(
         ctx,
@@ -639,6 +659,10 @@ impl Currency {
             opened: std::time::Instant::now(),
             target: None,
         };
+        if apply {
+            // Not caught up yet: no lease stands for this stream, whatever an earlier leader left.
+            crate::leader::fenced_execute(ctx, "select rebac.watch_opening()", &[]).await?;
+        }
         if apply && !ctx.config.watch_marker {
             currency.target = Some(catch_up_target(ctx).await?);
         }
@@ -688,6 +712,7 @@ async fn beat(ctx: &Ctx, checkpoint: Option<String>) -> anyhow::Result<()> {
     let tx = db.transaction().await?;
     crate::leader::assert_leader(ctx, &tx).await?;
     tx.execute("select rebac.watch_alive()", &[]).await?;
+    known_current(ctx, std::time::Instant::now());
     if let Some(position) = checkpoint {
         tx.execute(
             "update rebac.watch_state set zedtoken = $1 where scope = 'watch_applied'",
@@ -725,6 +750,9 @@ async fn apply_message(
         )
         .await?;
     tx.commit().await?;
+    if ctx.watch_current.load(Ordering::SeqCst) {
+        known_current(ctx, std::time::Instant::now());
+    }
     let (external, narrowed): (i32, i32) = (row.get(0), row.get(1));
     if external > 0 {
         tracing::info!(

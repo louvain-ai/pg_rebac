@@ -87,17 +87,35 @@ select t.ok((select current_until between now() + interval '59 seconds' and now(
 update rebac.watch_state set current_at = now() - interval '50 seconds' where scope = 'watch_applied';
 select t.ok(t.reads('1 hour'), 'while the lease runs the stream is current, though last written 50 s ago');
 
--- The stream drops and the daemon notices: the lease ends, and the grace runs from now, as with a beat a second.
-select rebac.watch_lost();
-select t.ok((select current_until is null and current_at > now() - interval '1 second'
-             from rebac.watch_state where scope = 'watch_applied'), 'watch_lost ends the lease; it was current until now');
+-- The stream drops and the daemon notices: the lease ends, and the grace runs from the last moment the daemon knew
+-- the stream was current, which it passes, not from now (a stream that fell behind before it dropped was not current
+-- until now).
+select rebac.watch_lost(now() - interval '3 seconds');
+select t.ok((select current_until is null and current_at between now() - interval '4 seconds' and now() - interval '2 seconds'
+             from rebac.watch_state where scope = 'watch_applied'), 'watch_lost ends the lease and dates currency as told');
+update rebac.watch_state set current_at = now() where scope = 'watch_applied';
 select t.ok(t.reads('1 hour'), 'within the grace of the drop, everyone still reads');
 update rebac.watch_state set current_at = now() - interval '6 seconds' where scope = 'watch_applied';
 select t.ok(not t.reads('1 hour'), 'past the grace, a set looked up before the drop fails closed');
 select t.ok(t.reads('1 second'), 'and one looked up since still reads');
-select rebac.watch_lost();
+select rebac.watch_lost(now());
 select t.ok((select current_at < now() - interval '5 seconds' from rebac.watch_state where scope = 'watch_applied'),
             'with no lease to end (a replay that never caught up), watch_lost moves nothing');
+
+-- A stream that opens and is not caught up holds no lease: one left by a leader that died, or by this daemon before
+-- a restart, ends at once, and currency stays where it was, so reads close after the grace while the replay runs.
+select rebac.watch_alive();
+update rebac.watch_state set current_at = now() - interval '1 minute' where scope = 'watch_applied';
+select rebac.watch_opening();
+select t.ok((select current_until is null and current_at < now() - interval '59 seconds'
+             from rebac.watch_state where scope = 'watch_applied'), 'watch_opening ends a stale lease, moving nothing');
+select t.ok(not t.reads('1 hour'), 'so a set looked up before fails closed while the new stream replays');
+-- And watch_lost with nothing to date it by (a 0.3 daemon calls it so) moves nothing either.
+select rebac.watch_alive();
+update rebac.watch_state set current_at = now() - interval '1 minute' where scope = 'watch_applied';
+select rebac.watch_lost();
+select t.ok((select current_until is null and current_at < now() - interval '59 seconds'
+             from rebac.watch_state where scope = 'watch_applied'), 'watch_lost() ends the lease and moves nothing');
 
 -- A daemon that dies without ending its lease: reads stay open until it runs out, then the grace rule applies.
 select rebac.watch_alive();

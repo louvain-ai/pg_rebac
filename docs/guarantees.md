@@ -166,9 +166,11 @@
       set is exact as of the later of its own lookup and the last time the stream was current (`current_at`, moved
       only by a caught-up stream, and dated to when the head was read). While caught up, the leader holds a lease on
       currency (`current_until`), renewed every third of `max_staleness_ms` and ended (`rebac.watch_lost`, which
-      dates `current_at` to that moment) as soon as the stream stops being current; while the lease runs, every set
-      reads. A leader that dies without ending it leaves it standing at most `max_staleness_ms`, after which the
-      grace applies as usual: that is the bound for a dead daemon, where a beat every second made it the grace. A set
+      dates `current_at` to the last moment the daemon knew the stream was current, not to the moment it noticed)
+      as soon as the stream stops being current; while the lease runs, every set reads. A leader that dies without
+      ending it leaves it standing at most `max_staleness_ms`, after which the grace applies as usual: that is the
+      bound for a dead daemon, where a beat every second made it the grace. A new leader, or a daemon restarted, ends
+      any lease still standing as its stream opens (`rebac.watch_opening`), before the replay. A set
       is otherwise read while that is within
       `watch_grace_ms` (5 s; 0 turns the check off), and is `RB503` (`rebac_watch`) after. So the principals looked
       up since the stream was last current keep reading, everyone else fails closed after the grace, and

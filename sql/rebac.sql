@@ -2162,13 +2162,23 @@ language sql volatile as $$
   where scope = 'watch_applied'
 $$;
 
--- The stream stopped being current (it ended, failed to apply a message, or lost the leader lock): end the lease. It
--- was current until now, so the grace runs from here, exactly as when currency was written every second. A stream that
--- never caught up holds no lease, and its replay never counts as currency.
-create or replace function rebac.watch_lost() returns void
+-- The stream stopped being current (it ended, failed to apply a message, or lost the leader lock): end the lease.
+-- `at` is the last moment the daemon knew the stream was current, which the grace then runs from: not now, since a
+-- stream can fall behind before it drops. Without one (a 0.3 daemon calls it so), currency stays where it was. A
+-- stream that never caught up holds no lease, and its replay never counts as currency.
+drop function if exists rebac.watch_lost();
+create or replace function rebac.watch_lost(at timestamptz default null) returns void
 language sql volatile as $$
-  update rebac.watch_state set current_at = greatest(current_at, now()), current_until = null
+  update rebac.watch_state set current_at = case when at is null then current_at else greatest(current_at, least(at, now())) end,
+    current_until = null
   where scope = 'watch_applied' and current_until is not null
+$$;
+
+-- A stream opens and is not caught up yet: whatever lease is standing (a leader's that died, or this daemon's before
+-- a restart) ends now, and currency does not move, so reads are judged by the grace while the replay runs.
+create or replace function rebac.watch_opening() returns void
+language sql volatile as $$
+  update rebac.watch_state set current_until = null where scope = 'watch_applied'
 $$;
 
 -- The leader fence. Among several daemons, only the one holding the session advisory lock (1919050596, 1) applies

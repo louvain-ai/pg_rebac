@@ -48,6 +48,9 @@ pub struct Ctx {
     /// The Watch stream is caught up and has applied every message it delivered (`GET /metrics` reports it; reads judge
     /// a dropped stream per principal, in `rebac.watch_ok`).
     pub watch_current: std::sync::atomic::AtomicBool,
+    /// The last moment this daemon knew the stream was current (caught up, a message applied, the lease renewed):
+    /// where the grace runs from when the stream stops being current (`rebac.watch_lost`).
+    pub watch_current_at: std::sync::Mutex<Option<std::time::Instant>>,
     /// The backend pid of the connection holding the leader lock, or 0 when this daemon does not lead.
     pub leader_pid: std::sync::atomic::AtomicI32,
     /// What wakes each loop (`crate::wake`).
@@ -91,6 +94,7 @@ impl Ctx {
             projection,
             closure_kick: tokio::sync::Notify::new(),
             watch_current: std::sync::atomic::AtomicBool::new(false),
+            watch_current_at: std::sync::Mutex::new(None),
             leader_pid: std::sync::atomic::AtomicI32::new(0),
             wake: wake::Wake::default(),
             lease_ms: std::sync::atomic::AtomicU64::new(u64::try_from(lease_ms).unwrap_or(0)),
