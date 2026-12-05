@@ -329,18 +329,22 @@ language sql immutable parallel safe as $$ select split_part(ref, ':', 1) $$;
 create or replace function rebac.obj_id(ref text) returns text
 language sql immutable parallel safe as $$ select substr(ref, strpos(ref, ':') + 1) $$;
 
--- The subject types principals read as ('subject_type', a comma-separated list), the default first.
+-- The subject types principals read as ('subject_type', a comma-separated list), the default first: each entry
+-- trimmed and an empty one dropped, as rebacd reads the same setting (db.rs, `subject_types`).
 create or replace function rebac.subject_types() returns text[]
 language sql stable parallel safe as $$
-  select string_to_array(replace(rebac.setting('subject_type'), ' ', ''), ',')
+  select array_remove(array(select btrim(x, E' \t\r\n')
+                            from unnest(string_to_array(rebac.setting('subject_type'), ',')) x), '')
 $$;
 
--- A principal's subject type: 'key:01K' names one of the subject types, and a name without a type reads as the
--- default's. A name whose type is not one of them has none, and reads as no implicit subject.
+-- A principal's subject type: a name without one reads as the default's, and 'key:01K' as one of the others. A name
+-- spelling the default type ('user:alice') or a type not listed has none, and reads as no implicit subject: one
+-- subject has one principal name, so a revocation narrows the name that holds its rows.
 create or replace function rebac.principal_type(p text) returns text
 language sql stable parallel safe as $$
-  select case when strpos(p, ':') = 0 then (rebac.subject_types())[1]
-              when split_part(p, ':', 1) = any(rebac.subject_types()) then split_part(p, ':', 1) end
+  select case when strpos(p, ':') = 0 then types[1]
+              when split_part(p, ':', 1) = any(types[2:]) then split_part(p, ':', 1) end
+  from (select rebac.subject_types() as types) s
 $$;
 
 -- A principal's implicit subject in tenant t: 'alice' is 'user:acme/alice', and 'key:01K' is 'key:acme/01K'.
@@ -350,12 +354,14 @@ language sql stable parallel safe as $$
 $$;
 
 -- Its inverse: the principal a subject of one of the subject types names in tenant t, or NULL for any other subject
--- (another type, or another tenant's prefix).
+-- (another type, another tenant's prefix, or an id holding ':', which no principal name can round-trip).
 create or replace function rebac.implicit_principal(t text, subj text) returns text
 language sql stable parallel safe as $$
-  select case when rebac.obj_type(subj) = (rebac.subject_types())[1] then rebac.strip(t, rebac.obj_id(subj))
-              when rebac.obj_type(subj) = any(rebac.subject_types())
-                then rebac.obj_type(subj) || ':' || rebac.strip(t, rebac.obj_id(subj)) end
+  select case when strpos(id, ':') > 0 then null
+              when ty = types[1] then id
+              when ty = any(types[2:]) then ty || ':' || id end
+  from (select rebac.obj_type(subj) as ty, rebac.strip(t, rebac.obj_id(subj)) as id,
+               rebac.subject_types() as types) s
 $$;
 
 -- 'group:acme/eng#member' as the set_grant table spells it in tenant t: 'group:eng#member'.

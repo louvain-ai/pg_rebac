@@ -21,7 +21,8 @@ pub fn pool(url: &str, size: usize) -> anyhow::Result<Pool> {
 pub struct Projection {
     pub resource_type: String,
     pub permission: String,
-    pub subject_types: Vec<String>,
+    /// Never empty: `load` refuses a list that names no type.
+    subject_types: Vec<String>,
 }
 
 impl Projection {
@@ -36,6 +37,11 @@ impl Projection {
             permission: get("permission").await?,
             subject_types: subject_types(&get("subject_type").await?)?,
         })
+    }
+
+    /// The projected subject types, the default first.
+    pub fn subject_types(&self) -> &[String] {
+        &self.subject_types
     }
 
     /// The type a principal named without one reads as: the first subject type.
@@ -65,5 +71,21 @@ pub fn strip(prefix: &str, id: &str) -> Option<String> {
         Some(id.to_string())
     } else {
         id.strip_prefix(prefix).map(str::to_string)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::subject_types;
+
+    #[test]
+    fn a_list_is_trimmed_and_its_empty_entries_dropped() {
+        assert_eq!(subject_types(" user ,\tkey,, ").unwrap(), ["user", "key"]);
+    }
+
+    #[test]
+    fn a_list_that_names_no_type_is_refused() {
+        assert!(subject_types("").is_err());
+        assert!(subject_types(" , ,").is_err());
     }
 }

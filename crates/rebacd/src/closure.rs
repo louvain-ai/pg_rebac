@@ -27,6 +27,20 @@ pub fn derive_text(ctx: &Ctx, text: &str) -> Derived {
         Ok(s) => s,
         Err(e) => return Derived::Unsupported(format!("the schema does not parse: {e}")),
     };
+    // A projected subject type the schema does not define could never be looked up: refused, as a closure would be.
+    let undefined: Vec<&str> = ctx
+        .projection
+        .subject_types()
+        .iter()
+        .filter(|ty| !schema.definitions.contains_key(ty.as_str()))
+        .map(String::as_str)
+        .collect();
+    if !undefined.is_empty() {
+        return Derived::Unsupported(format!(
+            "rebac.config's subject_type names types the schema does not define: {}",
+            undefined.join(", ")
+        ));
+    }
     match closure(
         &schema,
         &ctx.projection.resource_type,

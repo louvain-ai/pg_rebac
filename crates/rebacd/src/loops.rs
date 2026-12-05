@@ -174,7 +174,7 @@ async fn viewers(
     let perm = &ctx.projection.permission;
     let deadline = ctx.config.deadline();
     let mut out = Vec::new();
-    for ty in &ctx.projection.subject_types {
+    for ty in ctx.projection.subject_types() {
         out.extend(
             ctx.spicedb
                 .lookup_subjects(resource, perm, ty, None, token, deadline)
@@ -448,8 +448,9 @@ async fn catch_up_target(ctx: &Ctx) -> anyhow::Result<CatchUp> {
 /// prefix, so it maps to nobody (G5); the loop also drops it before `rebac.apply_watch` sees it.
 pub const WATCH_MARKER: &str = "__rebac_watch_marker";
 
-/// Touch `<resource_type>:__rebac_watch_marker#<a direct relation>@<default subject type>:__rebac_watch_marker` and return the
-/// token SpiceDB wrote it at. A TOUCH of an unchanged relationship still writes a revision, and Watch reports it.
+/// Touch `<resource_type>:__rebac_watch_marker#<a direct relation>@<default subject type>:__rebac_watch_marker`
+/// and return the token SpiceDB wrote it at. A TOUCH of an unchanged relationship still writes a revision, and Watch
+/// reports it.
 async fn write_marker(ctx: &Ctx) -> anyhow::Result<String> {
     let p = &ctx.projection;
     let rel: Option<String> = ctx
