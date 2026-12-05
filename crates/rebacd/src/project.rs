@@ -336,6 +336,22 @@ mod tests {
         xs.iter().map(|x| (*x).to_string()).collect()
     }
 
+    /// The digest's bytes, pinned: SHA-256 over the count, then each id's length and bytes (lengths as 64-bit
+    /// big-endian), for ids in byte order. `rebac.confirm` compares a digest stored by one release with one computed
+    /// by the next, so the encoding may never drift.
+    #[test]
+    fn a_lookup_digest_is_the_canonical_set_digest() {
+        let hex = |d: Vec<u8>| d.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        assert_eq!(
+            hex(lookup_digest(&ids(&["B", "a", "é"]), None)),
+            "c9b977b8cda4abd38dbdcf7785f64326d22ab7b22e111b24cb22f1a680391b83"
+        );
+        assert_eq!(
+            hex(lookup_digest(&[], None)),
+            "af5570f5a1810b7af78caf4bc70a660f0df51e42baf91d4de5b2328de0e83dfc"
+        );
+    }
+
     #[test]
     fn a_lookup_digest_tells_apart_what_a_projection_would() {
         let base = lookup_digest(&ids(&["a", "b"]), Some(&ids(&["#group:eng#member"])));
