@@ -90,6 +90,11 @@ async fn main() -> anyhow::Result<()> {
                 config.mode = Mode::Shadow;
             }
             let ctx = Arc::new(Ctx::connect(config).await?);
+            rebacd::db::check_connection_limit(
+                &ctx.pool.get().await?,
+                rebacd::db::connections_per_daemon(ctx.config.refresh_concurrency),
+            )
+            .await?;
             closure::check_at_start(&ctx, accept_schema).await?;
             let upgrade = ctx.clone();
             tokio::spawn(async move {

@@ -61,7 +61,10 @@ pub struct Ctx {
 
 impl Ctx {
     pub async fn connect(config: config::Config) -> anyhow::Result<Self> {
-        let pool = db::pool(&config.database_url()?, config.refresh_concurrency + 6)?;
+        let pool = db::pool(
+            &config.database_url()?,
+            db::connections_per_daemon(config.refresh_concurrency) - 2,
+        )?;
         let spicedb = spicedb::SpiceDb::connect_with(
             &config.spicedb_endpoint,
             &config.spicedb_token()?,

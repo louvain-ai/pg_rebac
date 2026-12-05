@@ -1620,3 +1620,73 @@ async fn until(ctx: &Ctx, q: &str) -> bool {
     }
     false
 }
+
+/// A role whose connection limit cannot hold this daemon's connections, those of the daemons already running and a
+/// build or verify beside them: the daemon refuses to start, saying so, rather than leave a verify unable to connect.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_daemon_refuses_a_role_whose_connection_limit_is_too_small() {
+    if !enabled() {
+        return;
+    }
+    let url = fresh_db("rebac_it_connlimit").await;
+    let (db, conn) = tokio_postgres::connect(&url, tokio_postgres::NoTls)
+        .await
+        .unwrap();
+    tokio::spawn(conn);
+    db.batch_execute(
+        "do $$ begin if not exists (select 1 from pg_roles where rolname = 'rebacd_small') then
+           create role rebacd_small login password 'small'; end if; end $$;
+         alter role rebacd_small connection limit 6;
+         grant usage on schema rebac to rebacd_small;
+         grant select, insert, update, delete on all tables in schema rebac to rebacd_small;
+         grant usage, select on all sequences in schema rebac to rebacd_small;
+         grant execute on all functions in schema rebac to rebacd_small",
+    )
+    .await
+    .unwrap();
+    let mut small = url::Url::parse(&url).unwrap();
+    small.set_username("rebacd_small").unwrap();
+    small.set_password(Some("small")).unwrap();
+    let endpoint =
+        std::env::var("REBAC_IT_SPICEDB").unwrap_or_else(|_| "http://127.0.0.1:50061".into());
+    let dir = std::env::temp_dir().join(format!("rebacd-connlimit-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let toml = dir.join("rebac.toml");
+    std::fs::write(
+        &toml,
+        format!(
+            "database_url_env = \"REBAC_SMALL_DB\"\nspicedb_endpoint = \"{endpoint}\"\n\
+             spicedb_token_env = \"REBAC_IT_TOKEN\"\nlisten = \"127.0.0.1:0\"\n"
+        ),
+    )
+    .unwrap();
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_rebacd"))
+        .args(["--config", toml.to_str().unwrap(), "run"])
+        .env("REBAC_SMALL_DB", small.as_str())
+        .env("REBAC_IT_TOKEN", KEY)
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut exited = None;
+    for _ in 0..300 {
+        if let Some(status) = child.try_wait().unwrap() {
+            exited = Some(status);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    if exited.is_none() {
+        child.kill().unwrap();
+    }
+    let out = child.wait_with_output().unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        exited.is_some_and(|s| !s.success()),
+        "it refuses to run, at once"
+    );
+    assert!(
+        stderr.contains("connection limit"),
+        "and says why: {stderr}"
+    );
+}

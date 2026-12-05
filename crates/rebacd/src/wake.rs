@@ -70,7 +70,8 @@ async fn listen_once(
 ) -> anyhow::Result<()> {
     let (mut pg, tls) = crate::tls::configure(&ctx.config.database_url()?)?;
     // A dead network is noticed within about 25 s, not at the operating system's two hours.
-    pg.keepalives(true)
+    pg.application_name(crate::db::LISTEN_APPLICATION)
+        .keepalives(true)
         .keepalives_idle(Duration::from_secs(10))
         .keepalives_interval(Duration::from_secs(5))
         .keepalives_retries(3);

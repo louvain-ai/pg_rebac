@@ -144,6 +144,11 @@ grant execute on all functions in schema rebac to rebacd;
 
 Re-run the grants after an upgrade that adds tables or functions.
 
+If the role has a connection limit, it must hold every daemon at once: each opens up to `refresh_concurrency + 8`
+connections (12 by default), and a `rebacd build` or `verify` beside them up to 4. `rebacd run` refuses to start under
+a limit smaller than `daemons × (refresh_concurrency + 8) + 4`, counting the daemons already running, and says what it
+needs.
+
 Narrowing stages its work in temporary tables, so the daemon's role and every role that writes relationships through
 `rebac.write` need `TEMP` on the database. Postgres grants it to PUBLIC by default; where a hardening revokes it (the
 CIS benchmark does), grant it back: `grant temp on database <db> to rebacd, <writer role>;`. Without it the commit of a

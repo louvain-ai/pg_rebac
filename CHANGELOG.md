@@ -30,6 +30,12 @@
   On `sweep_bench`'s 2,000 principals (one run each), a sweep over unchanged sets ran 22% faster with grant nodes on
   and 28% faster with them off, and wrote 68% fewer rows with them off; `sweep_bench` now reports what a sweep writes.
 
+### Added
+
+- **`rebacd run` refuses a daemon role whose connection limit is too small** for every running daemon
+  (`refresh_concurrency + 8` connections each) and a build or verify beside them (4), and names the limit it needs.
+  Too small, the limit failed later and quietly: a pool could not grow, or a scheduled verify could not connect.
+
 ### Fixed
 
 - **Postgres datastore revisions are compared as SpiceDB compares them**, by what each snapshot has seen settle, so a
