@@ -90,6 +90,8 @@
    - A daemon that is not live, a set older than the freshness bound or of unknown age, an unavailable lookup and an
      over-cap set are each `RB503`. So is a principal reading through a grant node that is unavailable, over its
      cap or stale.
+   - A principal one of whose subjects was unlinked (its `rebac.subject` row deleted, untrusted or moved) is `RB503`
+     until it is re-projected, which is queued first and fully consistent.
    - A node name read as a principal is `RB400`.
    - None of these is an empty set, or a wider one.
 

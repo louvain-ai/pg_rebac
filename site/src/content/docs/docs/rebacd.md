@@ -43,8 +43,9 @@ daemon ran 47 transactions against 0.3.1's 2,873 ([`examples/idle-traffic`](http
   stores only what none of its grant nodes holds. A grant node is refreshed the same way, with the set itself as the
   subject; a wildcard's node is looked up as `wildcard_probe` and kept to the containers mirrored as granted to the
   wildcard.
-- **Sweep.** Every `sweep_interval_ms` (a day) re-projects principals and grant nodes at low priority and
-  re-sends each recent revocation once, after `sweep_settle_ms` (5 minutes). It is the backstop: revocations through
+- **Sweep.** Every `sweep_interval_ms` (a day) re-projects principals and grant nodes at low priority, and every
+  `sweep_settle_ms` (5 minutes) re-sends each revocation delivered since once, which withdraws a grant a frozen relay
+  landed late. It is the backstop: revocations through
   `rebac.write` are in force at commit, Watch applies the rest as they are delivered, and grants refresh whom they
   name. A principal whose lookup is unchanged costs one small update.
 - **Heartbeat.** A lease. The daemon asks SpiceDB every `heartbeat_ms`, and writes a beat to Postgres every third
@@ -103,8 +104,8 @@ watch             = true
 | `refresh_lease_ms` | 60000 | How long a claimed refresh is held before another daemon may take it |
 | `refresh_idle_ms` | 250 | The wait after a failed refresh pass; an idle worker waits for `rebac_refresh` or the next row's due time |
 | `wake_fallback_ms` | 600000 | The longest any loop sleeps without being woken |
-| `sweep_interval_ms` | 86400000 | How often the sweep re-projects everyone and re-sends recent revocations once; the daemon refuses to start unless it is below `max_projection_age_ms` |
-| `sweep_settle_ms` | 300000 | How old a delivered revocation must be before the sweep re-sends it |
+| `sweep_interval_ms` | 86400000 | How often the sweep re-projects everyone; the daemon refuses to start unless it is below `max_projection_age_ms` |
+| `sweep_settle_ms` | 300000 | How old a delivered revocation must be before it is re-sent once, and how often the leader looks for one |
 | `closure_check_ms` | 10000 | How often the live schema is re-read for a closure change |
 | `watch_resume_max_age_ms` | 3600000 | The oldest Watch position resumed from; older restarts from head with a gap |
 | `watch_marker` | false | A reopened stream waits for a marker relationship it touches, not for the head revision |

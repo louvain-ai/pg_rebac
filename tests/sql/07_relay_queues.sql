@@ -79,6 +79,17 @@ update rebac.sweep_claim set last_at = now() - interval '1 hour';
 select t.eq((select requeued from rebac.sweep(900000, 300000)), 0::bigint, 'never twice');
 select t.eq((select requeued from rebac.sweep(900000, 300000)), 0::bigint, 'one sweep per interval');
 
+-- The re-send runs on its own timer, every settle_ms, so a grant a frozen relay landed late stands for minutes, not
+-- until the daily sweep.
+delete from rebac.outbox;
+select rebac.write('delete', 'container:acme/s', 'member', 'user:acme/q');
+update rebac.outbox set synced_at = now() - interval '1 minute';
+select t.eq(rebac.resend_revocations(300000, 172800000), 0::bigint, 'not before it settles');
+update rebac.outbox set synced_at = now() - interval '6 minutes';
+select t.eq(rebac.resend_revocations(300000, 172800000), 1::bigint, 're-sent once it settles, sweep or not');
+update rebac.outbox set synced_at = now() - interval '6 minutes';
+select t.eq(rebac.resend_revocations(300000, 172800000), 0::bigint, 'and never twice');
+
 -- Pruning keeps the latest row of every relationship (narrowing's "still held" reads it), anything undelivered or
 -- quarantined, and anything delivered recently; it deletes delivered rows a later row of the same relationship
 -- superseded.

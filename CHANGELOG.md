@@ -30,6 +30,20 @@
   On `sweep_bench`'s 2,000 principals (one run each), a sweep over unchanged sets ran 22% faster with grant nodes on
   and 28% faster with them off, and wrote 68% fewer rows with them off; `sweep_bench` now reports what a sweep writes.
 
+### Fixed
+
+- **`rebac.confirm` could keep a set narrower than SpiceDB.** A grant node refreshed between a member's subtraction
+  against it and the member's stored versions, or a wildcard node cut to a mirror that later grew, left a digest that
+  confirmed the narrower set until a holder's version moved. `rebac.project` now reads the nodes' versions in the
+  statement that subtracts their rows, and keeps a digest only for a projection that filtered nothing out of its
+  lookup. Never an over-grant.
+- **Unlinking a subject fails its principal closed at once.** Deleting or untrusting a `rebac.subject` row left what
+  that subject was granted among the principal's rows until its next lookup, which the daily sweep made up to a day.
+  A trigger (`rebac.subject_unlinked`, SECURITY DEFINER) now forgets the principal's lookup time and queues its
+  refresh first, fully consistent.
+- **A grant a frozen relay landed late is withdrawn within minutes.** The leader re-sends each delivered revocation
+  once every `sweep_settle_ms` (`rebac.resend_revocations`, new), not only from the daily sweep.
+
 ### Upgrading
 
 - Re-running the SQL moves `max_staleness_ms` from 5,000 to 60,000 and `max_projection_age_ms` from 3,600,000 to

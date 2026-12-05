@@ -211,8 +211,9 @@ async fn viewers(
     Ok(out)
 }
 
-/// The backstop: once every `sweep_interval_ms` the leader re-sends recent revocations once and re-projects everyone
-/// (`rebac.sweep`). It sleeps until the sweep is due (`rebac.sweep_due_ms`), or until a Watch gap forces it
+/// The backstops, both the leader's. Every `sweep_settle_ms` it re-sends each delivered revocation once
+/// (`rebac.resend_revocations`), which withdraws a grant a frozen relay landed late; once every `sweep_interval_ms` it
+/// re-projects everyone (`rebac.sweep`). It sleeps until the next is due, or until a Watch gap forces the sweep
 /// (`rebac_sweep`); a daemon that does not lead looks again every `leader_retry_ms`, without asking Postgres.
 pub async fn sweep_loop(ctx: Arc<Ctx>, mut stop: watch::Receiver<bool>) {
     let not_leading = Duration::from_millis(ctx.config.leader_retry_ms.max(100));
@@ -232,29 +233,45 @@ pub async fn sweep_loop(ctx: Arc<Ctx>, mut stop: watch::Receiver<bool>) {
     }
 }
 
-/// Sweep when due; return how long until the next one.
+/// Re-send settled revocations, and sweep when due; return how long until either is next due.
 async fn sweep_if_due(ctx: &Ctx) -> anyhow::Result<Duration> {
     let c = ctx.pool.get().await?;
     let interval = ctx.config.sweep_interval_ms;
+    let settle = ctx.config.sweep_settle_ms;
+    if ctx.config.mode == Mode::Live {
+        let resent: i64 = c
+            .query_one(
+                "select rebac.resend_revocations($1, $2)",
+                &[&settle, &(2 * interval)],
+            )
+            .await?
+            .get(0);
+        if resent > 0 {
+            tracing::info!(resent, "settled revocations re-sent");
+        }
+    }
     let due: i64 = c
         .query_one("select rebac.sweep_due_ms($1)", &[&interval])
         .await?
         .get(0);
-    if due > 0 {
-        return Ok(Duration::from_millis(u64::try_from(due).unwrap_or(0)));
-    }
-    let requeue = ctx.config.mode == Mode::Live;
-    let row = c
-        .query_one(
-            "select requeued, principals from rebac.sweep($1, $2, $3)",
-            &[&interval, &ctx.config.sweep_settle_ms, &requeue],
-        )
-        .await?;
-    let (requeued, principals): (i64, i64) = (row.get(0), row.get(1));
-    if requeued > 0 || principals > 0 {
-        tracing::info!(requeued, principals, "permission sweep");
-    }
-    Ok(Duration::from_millis(u64::try_from(interval).unwrap_or(0)))
+    let next = if due > 0 {
+        due
+    } else {
+        let principals: i64 = c
+            .query_one(
+                "select principals from rebac.sweep($1, $2, false)",
+                &[&interval, &settle],
+            )
+            .await?
+            .get(0);
+        if principals > 0 {
+            tracing::info!(principals, "permission sweep");
+        }
+        interval
+    };
+    Ok(Duration::from_millis(
+        u64::try_from(next.min(settle)).unwrap_or(0),
+    ))
 }
 
 /// The heartbeat the liveness bound reads, as a lease. SpiceDB is asked every `heartbeat_ms`; Postgres is written

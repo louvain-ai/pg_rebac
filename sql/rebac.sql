@@ -17,10 +17,10 @@
 --   RB422 rebac_invalid         a write the fence refuses (a tenant mismatch, a malformed reference)
 -- "Never asked", "nothing" and "unavailable" are three different answers, and only "nothing" is an empty set.
 --
--- Search paths. The two SECURITY DEFINER functions (rebac.set_principal, rebac.session_readable_set) pin
--- `search_path = pg_catalog, pg_temp`. Every other function runs with the caller's rights and leaves it alone, so
--- that rebac.readable_set stays inlinable (a function with a SET clause never is); each names its own objects
--- `rebac.`-qualified.
+-- Search paths. The three SECURITY DEFINER functions (rebac.set_principal, rebac.session_readable_set and the trigger
+-- rebac.subject_unlinked) pin `search_path = pg_catalog, pg_temp`. Every other function runs with the caller's rights
+-- and leaves it alone, so that rebac.readable_set stays inlinable (a function with a SET clause never is); each names
+-- its own objects `rebac.`-qualified.
 
 create schema if not exists rebac;
 
@@ -635,12 +635,14 @@ language sql stable as $$
 $$;
 
 -- Every holder of a principal with its version, spelt out: equal exactly when none of their rows or memberships has
--- changed. rebac.confirm compares it, so it is the counters themselves and not a hash of them.
-create or replace function rebac.holders_state(t text, p text) returns text
+-- changed. rebac.confirm compares it, so it is the counters themselves and not a hash of them. `nodes_only` leaves the
+-- principal out: rebac.project reads that in the statement that subtracts the nodes' rows.
+drop function if exists rebac.holders_state(text, text);
+create or replace function rebac.holders_state(t text, p text, nodes_only boolean default false) returns text
 language sql stable as $$
   select string_agg(principal || '=' || version, ',' order by principal collate "C")
   from rebac.principal_state
-  where tenant = t and principal = any((select rebac.holders_of(t, p))::text[])
+  where tenant = t and principal = any((select rebac.holders_of(t, p))::text[]) and not (nodes_only and principal = p)
 $$;
 
 -- The grant nodes a principal reads through that a read would refuse soon or now (unknown age, older than half the
@@ -911,6 +913,9 @@ declare
   gone text[];
   held text[];
   n integer;
+  n_in integer;          -- distinct containers the lookup named
+  pure boolean;          -- the rows are a function of the lookup alone, so the same lookup may be confirmed
+  subtracted text;       -- the nodes' versions in the snapshot their rows were subtracted in
 begin
   perform rebac.checked_tenant(t);
   if target not in ('live', 'shadow') then
@@ -925,9 +930,11 @@ begin
     end if;
     return 0;
   end if;
-  select coalesce(array_agg(distinct c), '{}') into final
+  select coalesce(array_agg(distinct c) filter (where c not in (select rebac.pending_revoked(t, p))), '{}'),
+         count(distinct c)
+    into final, n_in
   from unnest(containers) c
-  where c is not null and c not in (select rebac.pending_revoked(t, p));
+  where c is not null;
 
   -- Shadow: every grant expanded per principal, no nodes, no cap, no state: the set alone, for comparison.
   if target = 'shadow' then
@@ -944,6 +951,9 @@ begin
     select coalesce(array_agg(c), '{}') into final
     from unnest(final) c where c in (select rebac.wildcard_closure(t, p));
   end if;
+  -- Anything filtered out of the lookup (a pending revocation, the wildcard's mirror) depends on more than the lookup.
+  pure := cardinality(final) = n_in
+          and not exists (select 1 from unnest(nodes) x where x in (select rebac.pending_left_nodes(t, p)));
   if not is_node and nodes is not null and rebac.nodes_on() then
     delete from rebac.node_member m where m.tenant = t and m.principal = p
       and (m.node <> all(nodes) or m.node in (select rebac.pending_left_nodes(t, p)));
@@ -953,7 +963,7 @@ begin
     on conflict do nothing;
     held := array_remove(rebac.holders_of(t, p), p);
     if cardinality(held) > 0 then
-      select coalesce(array_agg(c), '{}') into final
+      select coalesce(array_agg(c), '{}'), rebac.holders_state(t, p, nodes_only => true) into final, subtracted
       from unnest(final) c
       where not exists (select 1 from rebac.readable r
                         where r.tenant = t and r.principal = any(held) and r.container = c);
@@ -1009,7 +1019,12 @@ begin
       from rebac.node_member m where m.tenant = t and m.node = p;
     end if;
   end if;
-  update rebac.principal_state s set digest = input_digest, digest_holders = rebac.holders_state(t, p)
+  -- One statement, so the versions stored are the ones compared: a node refreshed since the subtraction leaves no
+  -- digest, and the next lookup is projected again rather than confirmed.
+  update rebac.principal_state s
+  set digest = case when pure and (subtracted is null or subtracted = rebac.holders_state(t, p, nodes_only => true))
+                    then input_digest end,
+      digest_holders = rebac.holders_state(t, p)
   where s.tenant = t and s.principal = p;
   return n;
 end $$;
@@ -1697,6 +1712,25 @@ language sql volatile as $$
         generation = rebac.refresh.generation + 1
 $$;
 
+-- Unlinking a subject from a principal (deleting or untrusting its row, or moving it) leaves what that subject was
+-- granted among the principal's rows until its next lookup. So the lookup's time is forgotten, which fails the
+-- principal closed at once (RB503), and it is refreshed first, fully consistent. Linking only widens what SpiceDB
+-- answers, so the next refresh is soon enough. It only ever closes reads and queues work, so it runs as the owner and
+-- the application that links identities needs no access to the projection.
+create or replace function rebac.subject_unlinked() returns trigger
+language plpgsql security definer set search_path = pg_catalog, pg_temp as $$
+begin
+  if old.trusted and (tg_op = 'DELETE' or not new.trusted or (new.tenant, new.principal, new.subject)
+                                                              is distinct from (old.tenant, old.principal, old.subject)) then
+    update rebac.principal_state set looked_up_at = null where tenant = old.tenant and principal = old.principal;
+    perform rebac.enqueue_refresh(old.tenant, old.principal, 0::smallint, '');
+  end if;
+  return null;
+end $$;
+drop trigger if exists rebac_subject_unlinked on rebac.subject;
+create trigger rebac_subject_unlinked after update or delete on rebac.subject
+  for each row execute function rebac.subject_unlinked();
+
 -- Claim a relay pass: per tenant, revocations first, commit order within each, at most `per_tenant` from any one,
 -- and never a row whose relationship has an earlier row still undelivered, so no two relays reorder one
 -- relationship. The tenant walk is a loose index scan (one probe per tenant with pending work), and each tenant
@@ -1934,30 +1968,38 @@ language sql volatile as $$
   where tenant = t and resource = res
 $$;
 
--- The slow backstop. Claimed by one replica per interval. Re-sends each recent revocation ONCE, after it has settled
--- (a grant a frozen relay landed late is withdrawn by that one re-send, because the relay's ordering delivers it
--- after every earlier row for its relationship), and re-projects every principal at sweep priority.
+-- Re-send each delivered revocation ONCE, `settle_ms` after its delivery (and within `window_ms` of it). A grant a
+-- frozen relay landed late, after the delete that followed it, is withdrawn by that re-send, because the relay's
+-- ordering delivers it after every earlier row for its relationship. The daemon's leader runs it every `settle_ms`,
+-- so such a grant stands for at most about twice that, not until the next sweep.
+create or replace function rebac.resend_revocations(settle_ms bigint, window_ms bigint) returns bigint
+language sql volatile as $$
+  with rq as (
+    update rebac.outbox o set synced_at = null, zedtoken = null, requeued_at = now()
+    where o.op = 'delete' and o.error is null and o.requeued_at is null
+      and o.synced_at > now() - window_ms * interval '1 millisecond'
+      and o.synced_at <= now() - settle_ms * interval '1 millisecond'
+      and exists (select 1 from rebac.view_relation v
+                  where v.resource_type = rebac.obj_type(o.resource) and v.relation = o.relation)
+      and not exists (select 1 from rebac.outbox n where n.resource = o.resource and n.relation = o.relation
+                        and n.subject = o.subject and n.seq > o.seq)
+    returning 1)
+  select count(*) from rq
+$$;
+
+-- The slow backstop. Claimed by one replica per interval: re-projects every principal at sweep priority. `requeue`
+-- also re-sends recent revocations, for a daemon that does not run rebac.resend_revocations on its own timer (0.3).
 create or replace function rebac.sweep(interval_ms bigint, settle_ms bigint, requeue boolean default true)
 returns table (requeued bigint, principals bigint)
 language plpgsql volatile as $$
-declare r bigint := 0; p bigint := 0; settle bigint := least(settle_ms, interval_ms);
+declare r bigint := 0; p bigint := 0;
 begin
   insert into rebac.sweep_claim (id, last_at) values (true, now())
   on conflict (id) do update set last_at = now()
   where rebac.sweep_claim.last_at <= now() - interval_ms * interval '1 millisecond';
   if not found then return query select 0::bigint, 0::bigint; return; end if;
   if requeue then
-    with rq as (
-      update rebac.outbox o set synced_at = null, zedtoken = null, requeued_at = now()
-      where o.op = 'delete' and o.error is null and o.requeued_at is null
-        and o.synced_at > now() - 2 * interval_ms * interval '1 millisecond'
-        and o.synced_at <= now() - settle * interval '1 millisecond'
-        and exists (select 1 from rebac.view_relation v
-                    where v.resource_type = rebac.obj_type(o.resource) and v.relation = o.relation)
-        and not exists (select 1 from rebac.outbox n where n.resource = o.resource and n.relation = o.relation
-                          and n.subject = o.subject and n.seq > o.seq)
-      returning 1)
-    select count(*) into r from rq;
+    r := rebac.resend_revocations(least(settle_ms, interval_ms), 2 * interval_ms);
   end if;
   with everyone as (
     select tenant, principal from rebac.principal_state where state <> 'retired'

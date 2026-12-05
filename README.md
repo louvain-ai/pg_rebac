@@ -260,7 +260,7 @@ from SpiceDB, and `rebacd verify --all-tenants --shadow` compares the two and fa
   - refreshes principals at least as fresh as the write that queued them, and writes nothing for a lookup whose
     SHA-256 matches the one the set was projected from;
   - backfills a tenant from ReadRelationships and LookupResources;
-  - re-sends each recent revocation once from a sweep;
+  - re-sends each delivered revocation once, five minutes after it lands;
   - applies SpiceDB's Watch, so a revocation written straight to SpiceDB is narrowed as it is delivered, or reads
     fail closed (G10);
   - derives the relations that can change the permission from the SpiceDB schema itself, and refuses a schema it
