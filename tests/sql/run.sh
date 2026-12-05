@@ -35,7 +35,7 @@ for f in "$here"/${1:-[0-9]*}.sql; do
   fi
   extra=""
   [ -n "$owner" ] && extra="owner"
-  if psql -v ON_ERROR_STOP=1 -qAt "$url" -f "$root/sql/rebac.sql" -f "$here/_helpers.sql" \
+  if psql -v ON_ERROR_STOP=1 -v root="$root" -qAt "$url" -f "$root/sql/rebac.sql" -f "$here/_helpers.sql" \
        -c "set t.dblink_password = '$extra'" -f "$f" >/dev/null 2>"$here/.$name.err"; then
     echo "ok   $name"
   else

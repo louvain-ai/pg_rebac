@@ -32,6 +32,19 @@
 
 ### Added
 
+- **Storages.** A read is answered by a storage, and the projection is the one this repository ships. The read
+  functions (`rebac.readable_set` in both forms, `readable_by`, `breadth`, `version`, and `rebac.fence`, which
+  `rebac.fenced_ids` probes through) are one-line wrappers over the storage in use, re-created by
+  `rebac.use_storage(s)` and re-applied at the end of `rebac.sql`. Another storage is a file of its own that registers
+  in `rebac.storage` with a hook, told of each revocation at commit (`rebac.storage_narrow`), a Watch gap, a stream
+  opening, a closure change, a re-run of `rebac.sql` and a switch to it (`rebac.storage_event`). Choosing a storage
+  that is not installed, or one missing a read body, is refused in a sentence naming what is. Under the projection,
+  nothing a read returns changes. See [Storages](https://pgrebac.com/docs/storages/).
+- **`rebacd::index::Index`**, the daemon's half of a storage: the Watch applier hands each index every message (asked
+  about before its transaction, applied inside it), the heartbeat each checkpoint, and `rebacd build --index` and
+  `rebacd verify --index` reach it by name. The CLI is `rebacd::cli::main`, which a build hands its indexes. This
+  repository's build carries none, and `rebacd run` refuses a storage installed in the database, or an
+  `[index.<name>]` configured, that it does not carry.
 - **`rebac_schema::closure_with`** derives the closure for a storage that keeps more shapes narrow than the projection
   (`Shapes::nested_sets`). `closure` still refuses nested groups, naming the relation.
 - **SpiceDB reads at a chosen revision** (`spicedb::At`: the configured consistency, exactly a token's revision, or

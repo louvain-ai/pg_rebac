@@ -463,7 +463,7 @@ pub async fn ensure_watch_position(ctx: &Ctx) -> anyhow::Result<()> {
 
 /// SpiceDB's head revision as a ZedToken, read-only (a fully consistent CheckPermission of a probe object; its answer
 /// is ignored).
-async fn head_token(ctx: &Ctx) -> anyhow::Result<String> {
+pub async fn head_token(ctx: &Ctx) -> anyhow::Result<String> {
     let p = &ctx.projection;
     let probe = |t: &str| format!("{t}:__rebac_head_probe");
     Ok(ctx
@@ -532,7 +532,7 @@ pub const WATCH_MARKER: &str = "__rebac_watch_marker";
 /// return the token SpiceDB wrote it at, a revision the Watch stream delivers. It is deleted first: SpiceDB reports no
 /// update for a TOUCH of a relationship it already holds (v1.56.2, both datastores), so only a touch that creates it is
 /// an event.
-async fn write_marker(ctx: &Ctx) -> anyhow::Result<String> {
+pub async fn write_marker(ctx: &Ctx) -> anyhow::Result<String> {
     let p = &ctx.projection;
     let rel: Option<String> = ctx
         .pool
@@ -574,11 +574,11 @@ async fn write_marker(ctx: &Ctx) -> anyhow::Result<String> {
 
 /// One Watch message as `rebac.apply_watch`'s parallel arrays.
 #[derive(Debug, Default)]
-struct WatchRows {
-    ops: Vec<&'static str>,
-    resources: Vec<String>,
-    relations: Vec<String>,
-    subjects: Vec<String>,
+pub struct WatchRows {
+    pub ops: Vec<&'static str>,
+    pub resources: Vec<String>,
+    pub relations: Vec<String>,
+    pub subjects: Vec<String>,
 }
 
 /// One Watch message as `rebac.apply_watch`'s arrays. A TOUCH carrying a caveat or an expiry is applied as a removal
@@ -708,7 +708,7 @@ impl Currency {
 
 /// Connected, and everything delivered is applied: the position is current as of now, and the lease on it renewed.
 /// A checkpoint delivered since the last beat (`checkpoint`) is stored as the applied position in the same
-/// transaction: it carried no change, so it is not worth a transaction of its own.
+/// transaction: it carried no change, so it is not worth a transaction of its own. Each index is handed it first.
 async fn beat(ctx: &Ctx, checkpoint: Option<String>) -> anyhow::Result<()> {
     if !crate::leader::is_leader(ctx) {
         anyhow::bail!("no longer the leader: stopping the Watch stream");
@@ -719,6 +719,9 @@ async fn beat(ctx: &Ctx, checkpoint: Option<String>) -> anyhow::Result<()> {
     tx.execute("select rebac.watch_alive()", &[]).await?;
     known_current(ctx, std::time::Instant::now());
     if let Some(position) = checkpoint {
+        for index in &ctx.indexes {
+            index.checkpoint(&tx, &position).await?;
+        }
         tx.execute(
             "update rebac.watch_state set zedtoken = $1 where scope = 'watch_applied'",
             &[&position],
@@ -729,7 +732,8 @@ async fn beat(ctx: &Ctx, checkpoint: Option<String>) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Apply one message in one transaction with its position, fenced (`rebac.apply_watch`). Returns the position.
+/// Apply one message in one transaction with its position, fenced (`rebac.apply_watch`), each index first
+/// (`crate::index`). Returns the position.
 async fn apply_message(
     ctx: &Ctx,
     msg: &crate::authzed::api::v1::WatchResponse,
@@ -737,9 +741,22 @@ async fn apply_message(
 ) -> anyhow::Result<Option<String>> {
     let token = msg.changes_through.as_ref().map(|t| t.token.clone());
     let rows = watch_rows(msg);
+    let change = crate::index::Change {
+        message: msg,
+        rows: &rows,
+        token: token.as_deref(),
+    };
+    let indexes = if apply { ctx.indexes.as_slice() } else { &[] };
+    let mut asked = Vec::with_capacity(indexes.len());
+    for index in indexes {
+        asked.push(index.ask(ctx, &change).await?);
+    }
     let mut db = ctx.pool.get().await?;
     let tx = db.transaction().await?;
     crate::leader::assert_leader(ctx, &tx).await?;
+    for (index, asked) in indexes.iter().zip(asked) {
+        index.apply(ctx, &tx, &change, asked).await?;
+    }
     let row = tx
         .query_one(
             "select external, narrowed from rebac.apply_watch($1, $2, $3, $4, $5, $6, $7)",

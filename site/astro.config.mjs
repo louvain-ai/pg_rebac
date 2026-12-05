@@ -68,6 +68,7 @@ export default defineConfig({
         },
         { label: "rebacd", slug: "docs/rebacd" },
         { label: "SpiceDB schema support", slug: "docs/schema-support" },
+        { label: "Storages", slug: "docs/storages" },
         { label: "Performance", slug: "docs/performance" },
         { label: "Operations", slug: "docs/operations" },
         { label: "Why not X?", slug: "docs/why-not" },

@@ -90,6 +90,9 @@ pub struct Config {
     pub leader_retry_ms: u64,
     /// How often the live schema is re-read to re-derive the closure (besides Watch's schema notices).
     pub closure_check_ms: u64,
+    /// Each index's own settings, `[index.<name>]`, read by the index this daemon carries by that name. A table for an
+    /// index it does not carry is refused at start.
+    pub index: std::collections::BTreeMap<String, toml::Table>,
 }
 
 impl Default for Config {
@@ -125,6 +128,7 @@ impl Default for Config {
             leader_election: true,
             leader_retry_ms: 2_000,
             closure_check_ms: 10_000,
+            index: std::collections::BTreeMap::new(),
         }
     }
 }

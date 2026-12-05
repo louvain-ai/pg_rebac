@@ -38,7 +38,9 @@
    A removal narrows the node's rows and every member's own copies of them, together with what is under them through
    self-arrows.
    If a lock cannot be taken within `narrow_lock_timeout_ms`, the COMMIT fails; it never commits an unnarrowed
-   revocation.
+   revocation. Another storage installed beside the projection ([Storages](https://pgrebac.com/docs/storages/)) is
+   told of the revocation in the same commit, through its hook; a hook that fails, or one whose function is gone,
+   fails the COMMIT the same way (`tests/sql/24_storage.sql`).
 
    Three kinds of removal narrow EVERYONE who holds a container: an arrow tuple (a file leaving its space), a grant to a
    subject set and a wildcard grant. They name no principal, so the trigger holds the TENANT exclusively before it reads

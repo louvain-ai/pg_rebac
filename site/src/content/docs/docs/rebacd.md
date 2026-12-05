@@ -115,6 +115,7 @@ watch             = true
 | `watch_marker` | false | A reopened stream waits for a marker relationship it touches, not for the head revision |
 | `leader_election` | true | Only the daemon holding the leader lock runs Watch, the closure check and the sweep |
 | `leader_retry_ms` | 2000 | How often a daemon that does not lead tries the lock |
+| `[index.<name>]` | none | The settings of an index the daemon carries ([Storages](/docs/storages/)); a table for an index it does not carry refuses the start |
 
 What is projected lives in the `rebac.config` table, which the SQL and the daemon both read, so the two cannot
 disagree:
@@ -281,12 +282,22 @@ rebacd verify --tenant acme --shadow         # against rebac.readable_shadow
 rebacd verify --isolation                    # across tenants that share a principal id
 rebacd verify --closure                      # rebac.view_relation against the live schema
 rebacd verify --all-tenants [--shadow]       # one line of totals, for a scheduled job
+rebacd verify --tenant acme --index <name>   # a tenant's index, one this rebacd carries
 ```
 
 Each principal's set is compared as it reads it, through its grant nodes. Extra rows (the projection grants what
 SpiceDB does not) are a fence violation and exit 2. Missing rows (SpiceDB
 grants what the projection lacks yet) are a freshness gap, reported separately and never summed with extras. A
 closure mismatch also exits 2.
+
+## Indexes
+
+A storage other than the projection ([Storages](/docs/storages/)) keeps an index beside it, and its daemon half is
+built into `rebacd`. This repository's build carries none. `rebacd run` refuses to start beside a storage installed in
+the database (`rebac.storage`) or configured in `rebac.toml` (`[index.<name>]`) that the build does not carry, naming
+it, because nothing would keep that index current. `rebacd build --index <name> --tenant <t>` and
+`rebacd verify --index <name> --tenant <t>` build and check one tenant's index; for an index the build does not
+carry they are refused, naming the ones it does.
 
 ## Logs
 

@@ -17,12 +17,25 @@
 --   RB422 rebac_invalid         a write the fence refuses (a tenant mismatch, a malformed reference)
 -- "Never asked", "nothing" and "unavailable" are three different answers, and only "nothing" is an empty set.
 --
--- Search paths. The three SECURITY DEFINER functions (rebac.set_principal, rebac.session_readable_set and the trigger
--- rebac.subject_unlinked) pin `search_path = pg_catalog, pg_temp`. Every other function runs with the caller's rights
--- and leaves it alone, so that rebac.readable_set stays inlinable (a function with a SET clause never is); each names
--- its own objects `rebac.`-qualified.
+-- Storages. A read is answered by a storage, and this file's is the projection. Another storage is a file of its own,
+-- installed after this one, that registers itself in rebac.storage; rebac.use_storage switches the read functions to
+-- it, and this file tells it, through its hook, of everything that can leave it behind (rebac.storage_event).
+--
+-- Search paths. The four SECURITY DEFINER functions (rebac.set_principal, rebac.session_readable_set,
+-- rebac.storage_narrow and the trigger rebac.subject_unlinked) pin `search_path = pg_catalog, pg_temp`. Every other
+-- function runs with the caller's rights and leaves it alone, so that rebac.readable_set stays inlinable (a function
+-- with a SET clause never is); each names its own objects `rebac.`-qualified.
 
 create schema if not exists rebac;
+
+-- Before this file replaces any function that calls a storage's hook, every storage is told ('reinstall'), so that one
+-- can see whether the functions in place still reached it: an older release's file, run over this one, did not.
+do $$
+begin
+  if to_regprocedure('rebac.storage_event(text,text)') is not null then
+    perform rebac.storage_event('reinstall');
+  end if;
+end $$;
 
 -- -------------------------------------------------------------------------------------------------------------------
 -- Configuration. One row per key; the daemon reads the same table, so SQL and daemon cannot disagree.
@@ -299,6 +312,15 @@ alter table rebac.principal_state add column if not exists subjects_version bigi
 alter table rebac.principal_state add column if not exists digest bytea;                               -- 0.4.0
 alter table rebac.principal_state add column if not exists digest_holders text;                       -- 0.4.0
 
+-- The storages that can answer a read: this file's projection, and any other a file of its own installed after this
+-- one. That file creates the storage's read bodies (rebac.readable_set_<name> and the rest, as the projection's below)
+-- and registers its HOOK, which rebac.storage_event calls with what happened. Only the owner writes this table.
+create table if not exists rebac.storage (
+  name text primary key check (name ~ '^[a-z][a-z0-9_]*$'),
+  hook regprocedure          -- a function of one text argument, the event; none for the projection, which needs none
+);
+insert into rebac.storage (name) values ('projection') on conflict (name) do nothing;
+
 -- -------------------------------------------------------------------------------------------------------------------
 -- Identity helpers.
 -- -------------------------------------------------------------------------------------------------------------------
@@ -494,6 +516,32 @@ $$;
 -- The read side.
 -- -------------------------------------------------------------------------------------------------------------------
 
+-- Whether anything may be read in tenant `t` now, as far as the daemon goes; raises RB503, else returns.
+--   * LIVENESS: the daemon is up and can reach SpiceDB and Postgres (a lease, max_staleness_ms). It says nothing about
+--     how current a set is.
+--   * THE CLOSURE: a schema change that alters what can grant view makes every set suspect until it is rebuilt.
+create or replace function rebac.daemon_ok(t text) returns void
+language plpgsql stable parallel safe as $$
+declare
+  bound bigint := coalesce(rebac.setting('max_staleness_ms'), '0')::bigint;
+  beat timestamptz;
+  cl rebac.closure_state;
+begin
+  if bound > 0 then
+    select max(heartbeat_at) into beat from rebac.watch_state where scope in ('*', t);
+    if beat is null or statement_timestamp() - beat > bound * interval '1 millisecond' then
+      raise exception 'rebac: the daemon is not live (no heartbeat within % ms)', bound
+        using errcode = 'RB503', hint = 'rebac_stale: check that rebacd is running and can reach SpiceDB';
+    end if;
+  end if;
+  select * into cl from rebac.closure_state;
+  if found and cl.state = 'invalid' then
+    raise exception 'rebac: the SpiceDB schema changed what grants view (%); reads wait for the rebuild',
+      coalesce(cl.reason, 'unknown')
+      using errcode = 'RB503', hint = 'rebac_closure: rebacd re-derives the closure and rebuilds; see rebac.closure_state';
+  end if;
+end $$;
+
 -- May THIS principal be read for, now? True to read its rows; false for a principal that reads nothing (retired, or
 -- a fresh "nothing" mark); otherwise it raises. The sets below use it as a pseudo-constant qual, which the planner
 -- places in a one-time gating filter, evaluated once and before the scan of rebac.readable.
@@ -501,9 +549,7 @@ create or replace function rebac.checked(p text) returns boolean
 language plpgsql stable parallel safe as $$
 declare
   t text := rebac.tenant();
-  bound bigint := coalesce(rebac.setting('max_staleness_ms'), '0')::bigint;
   age bigint := coalesce(rebac.setting('max_projection_age_ms'), '0')::bigint;
-  beat timestamptz;
   cl rebac.closure_state;
   st rebac.principal_state;
   nodes text[];             -- the grant nodes this principal reads through
@@ -518,21 +564,8 @@ begin
   if rebac.is_node(p) then
     raise exception 'rebac: % is a grant node, not a principal: nobody reads as one', p using errcode = 'RB400';
   end if;
-  -- Liveness: the daemon is up and can reach SpiceDB and Postgres. It says nothing about how current a set is.
-  if bound > 0 then
-    select max(heartbeat_at) into beat from rebac.watch_state where scope in ('*', t);
-    if beat is null or statement_timestamp() - beat > bound * interval '1 millisecond' then
-      raise exception 'rebac: the daemon is not live (no heartbeat within % ms)', bound
-        using errcode = 'RB503', hint = 'rebac_stale: check that rebacd is running and can reach SpiceDB';
-    end if;
-  end if;
-  -- The closure: a schema change that alters what can grant view makes every set suspect until it is rebuilt.
+  perform rebac.daemon_ok(t);
   select * into cl from rebac.closure_state;
-  if found and cl.state = 'invalid' then
-    raise exception 'rebac: the SpiceDB schema changed what grants view (%); reads wait for the rebuild',
-      coalesce(cl.reason, 'unknown')
-      using errcode = 'RB503', hint = 'rebac_closure: rebacd re-derives the closure and rebuilds; see rebac.closure_state';
-  end if;
   select * into st from rebac.principal_state where tenant = t and principal = p;
   if found then
     if st.state = 'retired' then return false; end if;
@@ -593,7 +626,7 @@ end $$;
 -- computed once in an InitPlan): still one table and one index, so a plan with the HNSW scan outside probes one index
 -- per candidate row (`principal = ANY(holders) AND container = c`), as in 0.2. A container held both directly and
 -- through a node, or through two nodes, appears more than once; `in` and `= any` are unaffected.
-create or replace function rebac.readable_set(p text) returns setof text
+create or replace function rebac.readable_set_projection(p text) returns setof text
 language sql stable parallel safe rows 1000 as $$
   select r.container from rebac.readable r
   where (select rebac.checked(p)) and r.tenant = (select rebac.tenant())
@@ -601,7 +634,7 @@ language sql stable parallel safe rows 1000 as $$
 $$;
 
 -- The set, narrowed by a list the caller resolved: an intersection, so the list can only narrow, never widen.
-create or replace function rebac.readable_set(p text, within text[]) returns setof text
+create or replace function rebac.readable_set_projection(p text, within text[]) returns setof text
 language sql stable parallel safe rows 1000 as $$
   select r.container from rebac.readable r
   where (select rebac.checked(p)) and r.tenant = (select rebac.tenant())
@@ -611,7 +644,7 @@ $$;
 
 -- One check, one container: the principal is checked first, always. Evaluated row by row, so use readable_set to
 -- filter a scan.
-create or replace function rebac.readable_by(p text, c text) returns boolean
+create or replace function rebac.readable_by_projection(p text, c text) returns boolean
 language plpgsql stable parallel safe as $$
 begin
   if not rebac.checked(p) then return false; end if;
@@ -622,7 +655,7 @@ end $$;
 -- How many containers a principal reads (checked like a read), for choosing the exact path or the ANN path: below
 -- a few thousand candidate rows the exact path is both faster and complete (docs/planner.md). The sum over its
 -- holders, read from rebac.principal_state: a container held through two of them counts twice.
-create or replace function rebac.breadth(p text) returns integer
+create or replace function rebac.breadth_projection(p text) returns integer
 language sql stable as $$
   select case when rebac.checked(p) then
     (select coalesce(sum(n_containers), 0)::integer from rebac.principal_state
@@ -632,13 +665,122 @@ $$;
 -- The set's version, for caches keyed on it: a value that changes whenever the principal's rows, its memberships or
 -- any of its nodes' rows change. With no node it is the principal's own counter, as in 0.2; with nodes it is a hash of
 -- every holder's counter, because a sum stands still when a membership removed takes a node's count away.
-create or replace function rebac.version(p text) returns bigint
+create or replace function rebac.version_projection(p text) returns bigint
 language sql stable as $$
   select case when count(*) filter (where principal <> p) = 0 then coalesce(max(version), 0)
               else hashtextextended(string_agg(principal || '=' || version, ',' order by principal collate "C"), 0) end
   from rebac.principal_state
   where tenant = rebac.tenant() and principal = any((select rebac.holders_of(rebac.tenant(), p))::text[])
 $$;
+
+-- What rebac.fenced_ids probes each candidate row with, for the projection: the principal's holders, a probe of
+-- rebac.readable by holder and container, and whether the set comes in more than one run (one per holder), which the
+-- index scan below would otherwise sort.
+create or replace function rebac.fence_projection(p text) returns table (keys text[], probe text, runs boolean)
+language sql stable as $$
+  select h, 'select true from rebac.readable r where r.tenant = $4 and r.principal = any($2) and r.container = x.%I limit 1',
+         cardinality(h) > 1
+  from (select rebac.holders_of(rebac.tenant(), p) as h) x
+$$;
+
+-- The read functions are one-line wrappers over the bodies of the storage in use (`_projection` above, or another
+-- storage's), so a statement is planned against one storage's body whole. Each stays an inlinable SQL function.
+-- rebac.use_storage switches them, and this file applies the stored choice here and again at its end.
+
+-- Refuses a storage that is not registered, or whose six bodies are not all there, naming what is missing.
+create or replace function rebac.storage_installed(s text) returns void
+language plpgsql stable as $$
+declare missing text;
+begin
+  if not exists (select 1 from rebac.storage where name = s) then
+    raise exception 'rebac: no storage named "%" is installed (installed: %)', s,
+      (select string_agg(name, ', ' order by name collate "C") from rebac.storage) using errcode = 'RB422';
+  end if;
+  select string_agg(f, ', ' order by f) into missing
+  from unnest(array['readable_set_%1$s(text)', 'readable_set_%1$s(text,text[])', 'readable_by_%1$s(text,text)',
+                    'breadth_%1$s(text)', 'version_%1$s(text)', 'fence_%1$s(text)']) b,
+       lateral (select format('rebac.' || b, s) as f) x
+  where to_regprocedure(f) is null;
+  if missing is not null then
+    raise exception 'rebac: storage "%" is registered but its SQL is not all installed (missing %)', s, missing
+      using errcode = 'RB422', hint = 'run the storage''s SQL file again';
+  end if;
+end $$;
+
+-- Re-creates the read functions over storage `s`'s bodies. A body that does not exist yet (a re-run of this file
+-- before the storage's own file, in an upgrade that adds one) leaves its wrapper failing every call until it does:
+-- closed, never another storage's answer. rebac.use_storage asks for every body before it switches.
+create or replace function rebac.apply_storage(s text) returns void
+language plpgsql volatile set check_function_bodies = off as $$
+begin
+  if not exists (select 1 from rebac.storage where name = s) then
+    perform rebac.storage_installed(s);   -- raises, naming what is installed
+  end if;
+  execute format($f$
+    create or replace function rebac.readable_set(p text) returns setof text
+    language sql stable parallel safe rows 1000 as $b$ select * from rebac.readable_set_%1$s(p) $b$;
+    create or replace function rebac.readable_set(p text, within text[]) returns setof text
+    language sql stable parallel safe rows 1000 as $b$ select * from rebac.readable_set_%1$s(p, within) $b$;
+    create or replace function rebac.readable_by(p text, c text) returns boolean
+    language sql stable parallel safe as $b$ select rebac.readable_by_%1$s(p, c) $b$;
+    create or replace function rebac.breadth(p text) returns integer
+    language sql stable as $b$ select rebac.breadth_%1$s(p) $b$;
+    create or replace function rebac.version(p text) returns bigint
+    language sql stable as $b$ select rebac.version_%1$s(p) $b$;
+    create or replace function rebac.fence(p text) returns table (keys text[], probe text, runs boolean)
+    language sql stable as $b$ select * from rebac.fence_%1$s(p) $b$;
+  $f$, s);
+end $$;
+revoke all on function rebac.apply_storage(text) from public;
+-- `psql -f` runs this file statement by statement, so from here to its end, and for good if it stops on an error,
+-- reads come from the storage in use, never from another.
+select rebac.apply_storage(coalesce(rebac.setting('storage'), 'projection'));
+
+-- Tell the storages that `event` happened: every registered hook in name order, or only storage `target`'s. A hook
+-- that raises fails the statement that caused the event, so a revocation's commit fails rather than leave a storage
+-- wider than the projection; so does a hook whose function is gone. The events: 'reinstall' (this file is about to
+-- replace the functions that call hooks), 'narrow' (rebac.storage_narrow), 'watch_gap' (Watch restarted from head, its
+-- position lost), 'watch_opening' (a stream opens, before it is caught up), 'closure_changed' (the closure was
+-- invalidated), and 'serve' (rebac.use_storage is about to switch reads to it: it raises if it may not serve).
+create or replace function rebac.storage_event(event text, target text default null) returns void
+language plpgsql volatile as $$
+declare
+  s record;
+  fn text;
+begin
+  for s in select name, hook from rebac.storage where hook is not null and (target is null or name = target)
+           order by name collate "C" loop
+    select format('%I.%I', n.nspname, p.proname) into fn
+    from pg_proc p join pg_namespace n on n.oid = p.pronamespace where p.oid = s.hook;
+    if fn is null then
+      raise exception 'rebac: storage "%"''s hook is gone', s.name
+        using errcode = 'RB503', hint = 'run the storage''s SQL file again';
+    end if;
+    execute format('select %s($1)', fn) using event;
+  end loop;
+end $$;
+revoke all on function rebac.storage_event(text, text) from public;
+
+-- 'narrow', from rebac.narrow_pending at commit, before it moves the transaction's mark, so that a storage reads the
+-- same outbox rows past the same mark. It runs as the owner and anyone may call it: it tells a storage only that the
+-- calling transaction queued revocations, and a storage may only narrow by them.
+create or replace function rebac.storage_narrow() returns void
+language plpgsql volatile security definer set search_path = pg_catalog, pg_temp as $$
+begin
+  perform rebac.storage_event('narrow');
+end $$;
+
+-- Switch the read functions to storage `s` and record it. The storage's hook is asked first ('serve') and may refuse.
+-- Switching to the projection is always allowed: it is kept whichever storage serves.
+create or replace function rebac.use_storage(s text) returns void
+language plpgsql volatile as $$
+begin
+  perform rebac.storage_installed(s);
+  perform rebac.storage_event('serve', s);
+  perform rebac.apply_storage(s);
+  insert into rebac.config (key, value) values ('storage', s) on conflict (key) do update set value = excluded.value;
+end $$;
+revoke all on function rebac.use_storage(text) from public;
 
 -- Every holder of a principal with its version, spelt out: equal exactly when none of their rows or memberships has
 -- changed. rebac.confirm compares it, so it is the counters themselves and not a hash of them. `nodes_only` leaves the
@@ -705,6 +847,7 @@ declare
   ids text[];
   ds float8[];
   exact_sql text;
+  fence record;
 begin
   if op not in ('<=>', '<->', '<#>', '<+>') then
     raise exception 'rebac.fenced_ids: op is a pgvector distance operator (<=>, <->, <#>, <+>)' using errcode = 'RB422';
@@ -716,7 +859,8 @@ begin
   -- A set read through several holders comes in one run per holder, and an unsorted array of thousands makes the
   -- index scan below sort it (measured 3x slower at 21,000): sort it here, in "C", the cheap order. One holder's
   -- rows come in index order already.
-  if cardinality(rebac.holders_of(rebac.tenant(), p)) > 1 then
+  select * into fence from rebac.fence(p);
+  if fence.runs then
     arr := array(select c from rebac.readable_set(p) c order by c collate "C");
   else
     arr := array(select * from rebac.readable_set(p));
@@ -751,17 +895,17 @@ begin
   -- relaxed_order returns the k rows slightly out of order: they are put back in order here. The fence is a probe per
   -- candidate row (a sub-select the planner cannot turn into a join), so the HNSW scan is always the outer loop: the
   -- `in` form lets the planner choose, and with grant nodes it cannot see a broad reader's breadth (docs/planner.md).
-  -- The set was checked above (rebac.readable_set raised or returned rows); the holders are computed once.
+  -- The set was checked above (rebac.readable_set raised or returned rows); the probe is the storage's own
+  -- (rebac.fence), its keys computed once.
   execute format(
     'select array_agg(s.i order by s.d), array_agg(s.d order by s.d) from (
        select x.%I::text as i, (x.%I %s $1)::float8 as d from %s x
-       where %s(select true from rebac.readable r where r.tenant = $4 and r.principal = any($2)
-                  and r.container = x.%I limit 1)
+       where %s(%s)
        order by x.%I %s $1 limit $3) s',
     id_col, embedding_col, op, tbl,
     case when tenant_col is null then '' else format('x.%I = rebac.tenant() and ', tenant_col) end,
-    container_col, embedding_col, op)
-    into ids, ds using q, rebac.holders_of(rebac.tenant(), p), k, rebac.tenant();
+    format(fence.probe, container_col), embedding_col, op)
+    into ids, ds using q, fence.keys, k, rebac.tenant();
   perform set_config('hnsw.iterative_scan', prior, true);
   -- The reader has more than `thr` candidate rows, so fewer than k from the scan means it stopped short
   -- (hnsw.max_scan_tuples): never returned short, the exact path answers instead.
@@ -1437,6 +1581,7 @@ begin
   select array_agg(seq order by seq) into seqs
   from rebac.outbox where committed_xid = pg_current_xact_id() and seq > upto;
   if seqs is null then return 0; end if;
+  perform rebac.storage_narrow();
   perform set_config('rebac._narrowed_upto', seqs[cardinality(seqs)]::text, true);
   return rebac.narrow_seqs(seqs);
 end $$;
@@ -2143,6 +2288,7 @@ language sql volatile as $$
   insert into rebac.watch_state (scope, zedtoken, watched_at, gap_at)
   values ('watch_applied', token, now(), clock_timestamp())
   on conflict (scope) do update set zedtoken = excluded.zedtoken, watched_at = now(), gap_at = clock_timestamp();
+  select rebac.storage_event('watch_gap');
   update rebac.sweep_claim set last_at = now() - interval '1 year';
   select pg_notify('rebac_sweep', '');
   -- A refresh already queued at a token could be served from before the gap: every one runs fully consistent, and one
@@ -2177,9 +2323,11 @@ $$;
 -- A stream opens and is not caught up yet: whatever lease is standing (a leader's that died, or this daemon's before
 -- a restart) ends now, and currency does not move, so reads are judged by the grace while the replay runs.
 create or replace function rebac.watch_opening() returns void
-language sql volatile as $$
-  update rebac.watch_state set current_until = null where scope = 'watch_applied'
-$$;
+language plpgsql volatile as $$
+begin
+  perform rebac.storage_event('watch_opening');
+  update rebac.watch_state set current_until = null where scope = 'watch_applied';
+end $$;
 
 -- The leader fence. Among several daemons, only the one holding the session advisory lock (1919050596, 1) applies
 -- Watch (a shadow daemon's lock is (1919050596, 2), so a shadow never displaces the live leader); every Watch write runs in a transaction that calls this first with the lock connection's backend pid. It
@@ -2240,19 +2388,20 @@ end $$;
 -- The daemon's closure transitions. INVALIDATE: reads fail closed from now on. ACCEPT: the rebuild is done; the
 -- principals projected before `changed_at` still fail closed one by one until each is re-projected.
 create or replace function rebac.invalidate_closure(why text) returns void
-language sql volatile as $$
+language plpgsql volatile as $$
+begin
   insert into rebac.closure_state (id, state, reason, changed_at) values (true, 'invalid', why, now())
   on conflict (id) do update set state = 'invalid', reason = excluded.reason, changed_at = now();
+  perform rebac.storage_event('closure_changed');
   -- The leader re-checks the closure at once rather than at its next timer.
-  select pg_notify('rebac_closure', '');
-$$;
+  perform pg_notify('rebac_closure', '');
+end $$;
 
 create or replace function rebac.accept_closure() returns void
 language sql volatile as $$
   insert into rebac.closure_state (id, state, reason, changed_at) values (true, 'valid', null, '-infinity')
   on conflict (id) do update set state = 'valid', reason = null
 $$;
-
 -- UPGRADING FROM 0.2: rows already projected hold every grant expanded per principal, and no membership has been
 -- recorded, so a grant to a set reaches those principals only once each is re-projected. The first install of this
 -- version forces the sweep to do that (reads stay correct meanwhile: the expanded rows are still read).
@@ -2275,3 +2424,7 @@ begin
     end if;
   end if;
 end $$;
+
+-- The read functions follow the stored storage, so re-running this file (the upgrade path) never puts the projection's
+-- bodies in front of a tenant that reads from another storage.
+select rebac.apply_storage(coalesce(rebac.setting('storage'), 'projection'));

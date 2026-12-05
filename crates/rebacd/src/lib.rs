@@ -22,10 +22,12 @@ pub mod google {
 }
 
 pub mod backfill;
+pub mod cli;
 pub mod closure;
 pub mod config;
 pub mod db;
 pub mod http;
+pub mod index;
 pub mod leader;
 pub mod logs;
 pub mod loops;
@@ -57,10 +59,20 @@ pub struct Ctx {
     pub wake: wake::Wake,
     /// How long a heartbeat or a Watch renewal vouches for: `max_staleness_ms`, as the last beat returned it.
     pub lease_ms: std::sync::atomic::AtomicU64,
+    /// The indexes this daemon keeps beside the projection (`crate::index`): none in this repository's build.
+    pub indexes: Vec<std::sync::Arc<dyn index::Index>>,
 }
 
 impl Ctx {
     pub async fn connect(config: config::Config) -> anyhow::Result<Self> {
+        Self::connect_with(config, Vec::new()).await
+    }
+
+    /// [`Ctx::connect`] for a daemon that carries `indexes`.
+    pub async fn connect_with(
+        config: config::Config,
+        indexes: Vec<std::sync::Arc<dyn index::Index>>,
+    ) -> anyhow::Result<Self> {
         let pool = db::pool(
             &config.database_url()?,
             db::connections_per_daemon(config.refresh_concurrency) - 2,
@@ -101,6 +113,7 @@ impl Ctx {
             leader_pid: std::sync::atomic::AtomicI32::new(0),
             wake: wake::Wake::default(),
             lease_ms: std::sync::atomic::AtomicU64::new(u64::try_from(lease_ms).unwrap_or(0)),
+            indexes,
         })
     }
 
