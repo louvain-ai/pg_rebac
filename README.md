@@ -238,8 +238,7 @@ from SpiceDB, and `rebacd verify --all-tenants --shadow` compares the two and fa
   sets and wildcards, including a refresh racing the commit, and needs READ COMMITTED: a revocation in a REPEATABLE READ
   or SERIALIZABLE transaction is refused (`RB422`). See [`docs/guarantees.md`](docs/guarantees.md).
   `rebac.write` answers the write's id, and `rebac.relayed(ids)` says whether those writes have reached SpiceDB: false
-  while one waits, true once all are delivered, and `RB422` for a write SpiceDB refused or an id that names no write
-  of this tenant.
+  while one waits in this tenant's outbox, true once none does, and `RB422` for a write SpiceDB refused or a NULL id.
 - **Group and company-wide grants stored once.** A grant to a subject set or a wildcard is one row per container,
   held by its grant node, which each member reads through at query time. The projection grows with grants, not with
   people times containers: at 100,000 people, 302 MB where per-principal rows took 26.9 GB

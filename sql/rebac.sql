@@ -1680,25 +1680,24 @@ language sql volatile as $$
   select count(*) from gone
 $$;
 
--- Whether writes (the ids rebac.write answered) have reached SpiceDB: true once every one is delivered, false while
--- any waits in the outbox. A write SpiceDB refused is an error, never false forever, and so is an id that names no
--- write of this tenant. A write no longer in the outbox was delivered before it was pruned: prune_outbox keeps every
--- undelivered and every refused row.
+-- Whether writes have reached SpiceDB, from the ids rebac.write answered: true once none of them waits in this tenant's
+-- outbox, false while one does. A write SpiceDB refused is an error (RB422, its reason in the detail), never a false
+-- that stays false, and so is a NULL id or a NULL list. An id with no row of this tenant's waits for nothing: a write
+-- delivered and since pruned (prune_outbox keeps every undelivered and every refused row), or one that never
+-- committed. An empty list is true.
 create or replace function rebac.relayed(writes bigint[]) returns boolean
 language plpgsql stable as $$
 declare
   t text := rebac.tenant();
   refused text;
 begin
+  if writes is null or array_position(writes, null) is not null then
+    raise exception 'rebac.relayed: a write id is NULL' using errcode = 'RB422';
+  end if;
   select o.error into refused from rebac.outbox o
   where o.seq = any(writes) and o.tenant = t and o.error is not null limit 1;
   if refused is not null then
     raise exception 'rebac.relayed: SpiceDB refused a write' using errcode = 'RB422', detail = refused;
-  end if;
-  if exists (select 1 from unnest(writes) w
-             where w > coalesce(pg_sequence_last_value('rebac.outbox_seq_seq'), 0)
-                or exists (select 1 from rebac.outbox o where o.seq = w and o.tenant <> t)) then
-    raise exception 'rebac.relayed: an id names no write of this tenant' using errcode = 'RB422';
   end if;
   return not exists (select 1 from rebac.outbox o where o.seq = any(writes) and o.tenant = t and o.synced_at is null);
 end $$;

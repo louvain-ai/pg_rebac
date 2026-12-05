@@ -60,6 +60,12 @@ through `rebac.write`, or the tenant has been backfilled.
 A grant shows up after the relay delivers it to SpiceDB and the principal is refreshed. Until then the reader is
 briefly narrower, which is the one direction a fence may err.
 
+An application that must not read before its grant is in SpiceDB waits on the ids `rebac.write` answered:
+`rebac.relayed(ids)` is false while one of them waits in this tenant's outbox and true once none does. An id with no
+row of this tenant's waits for nothing (a write delivered and since pruned, or one that never committed), so `true` is
+"nothing of mine still waits", not "this id was written". A write SpiceDB refused is `RB422` with its reason, and so is
+a NULL id: neither is a `false` that never turns `true`.
+
 ## Consistency of a lookup
 
 By default each refresh asks SpiceDB `at_least_as_fresh` the token SpiceDB returned for the delivery that queued
