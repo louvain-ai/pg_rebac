@@ -14,14 +14,14 @@
   8.8 kB of WAL, where 0.3.1 took 2,873, 227 and 42.5 kB (`examples/idle-traffic`, new).
 - **The heartbeat is a lease.** `rebac.heartbeat` returns `max_staleness_ms`, and the daemon renews it every third
   of that while SpiceDB and Postgres answer, instead of writing every second. `max_staleness_ms` defaults to 60,000
-  (was 5,000). Watch currency is a lease too (`watch_state.current_until`, new): a caught-up stream renews it at the
+  on a new install (was 5,000; an existing install keeps its own, see Upgrading). Watch currency is a lease too (`watch_state.current_until`, new): a caught-up stream renews it at the
   same cadence and ends it the moment it stops being current (`rebac.watch_lost`, new); while it runs, every set
   reads. A daemon that dies without ending its leases now fails reads closed within `max_staleness_ms`, where a beat
   a second made that 5 s; a stream that drops still fails its principals closed after `watch_grace_ms`. The leader
   watches its lock connection's task instead of querying it, and an idle store's Watch checkpoints are stored with
   the next renewal instead of one transaction each.
 - **The sweep runs daily** (`sweep_interval_ms` 86,400,000, was 900,000), and `max_projection_age_ms` defaults to
-  93,600,000, 26 hours (was one hour). The daemon refuses to start with a sweep interval at or above the bound. With
+  93,600,000, 26 hours, on a new install (was one hour; an existing install keeps its own, see Upgrading). The daemon refuses to start with a sweep interval at or above the bound. With
   `watch = false` the sweep is the only bound on changes made outside `rebac.write`, which it says at start.
 - **An unchanged lookup writes nothing.** A refresh hashes its lookup (SHA-256, in the daemon) and, when the hash
   matches the one the set was projected from and no holder's version has moved since, `rebac.confirm` (new) moves only
@@ -94,9 +94,14 @@
 
 ### Upgrading
 
-- Re-running the SQL moves `max_staleness_ms` from 5,000 to 60,000 and `max_projection_age_ms` from 3,600,000 to
-  93,600,000, once, and only where they still hold the old defaults. A 0.3 daemon keeps working against it (its beat
-  each second is a lease renewed early).
+- **An upgrade never changes a safety bound.** Re-running the SQL leaves `max_staleness_ms` and
+  `max_projection_age_ms` exactly as the install has them, the old defaults (5,000 and 3,600,000) included; the new
+  defaults apply to new installs only. To adopt them, an operator sets them:
+  `update rebac.config set value = '60000' where key = 'max_staleness_ms';` and
+  `update rebac.config set value = '93600000' where key = 'max_projection_age_ms';`.
+- Kept at one hour, `max_projection_age_ms` is below the new daily sweep, so `rebacd` refuses to start until either
+  the bound is raised as above or `sweep_interval_ms` in `rebac.toml` is set below it (the 0.3 default, 900,000). A 0.3
+  daemon keeps working against the SQL (its beat each second is a lease renewed early).
 
 ## 0.3.0
 

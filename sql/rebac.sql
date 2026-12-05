@@ -2409,13 +2409,6 @@ $$;
 -- re-read every tenant's relationships once at its next start (rebacd backfill does the same for one tenant).
 do $$
 begin
-  -- UPGRADING FROM 0.3: the daemon now beats a lease renewed every third of max_staleness_ms and sweeps daily, so the
-  -- two bounds move with it, from their old defaults only (a value an operator chose stays).
-  if not exists (select 1 from rebac.config where key = 'lease_installed') then
-    update rebac.config set value = '60000' where key = 'max_staleness_ms' and value = '5000';
-    update rebac.config set value = '93600000' where key = 'max_projection_age_ms' and value = '3600000';
-    insert into rebac.config (key, value) values ('lease_installed', now()::text);
-  end if;
   if not exists (select 1 from rebac.config where key = 'node_grants_installed') then
     update rebac.sweep_claim set last_at = now() - interval '1 year';
     insert into rebac.config (key, value) values ('node_grants_installed', now()::text);

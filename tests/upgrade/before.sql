@@ -22,3 +22,6 @@ select rebac.write('touch', 'group:acme/ops', 'member', 'user:acme/dee');
 update rebac.outbox set synced_at = now(), zedtoken = 'z0' where synced_at is null;
 select rebac.project('acme', 'dee', array['w-doc'], 'z0', 'live', now());
 insert into t.before values ('dee', array['w-doc']);
+-- The release's safety bounds, as it installed them: an upgrade must leave them exactly so.
+create table t.bounds as
+  select key, value from rebac.config where key in ('max_staleness_ms', 'max_projection_age_ms');

@@ -127,8 +127,8 @@ disagree:
 | `subject_type` | `user` (a comma-separated list, the first the default: with `user,key`, a principal `alice` reads as `user:<tenant>/alice` and `key:01K` as `key:<tenant>/01K`; every listed type must be defined in the SpiceDB schema, or rebacd refuses to start) |
 | `tenant_separator` | `/` (object ids are `<tenant>/<id>`; empty when ids carry no prefix; a tenant name may not contain it, `RB422`) |
 | `implicit_subject` | `true` |
-| `max_staleness_ms` | 60000 (liveness: how long a heartbeat, or a lease on Watch currency, vouches for the daemon; renewed every third of it) |
-| `max_projection_age_ms` | 93600000 (freshness: each set's last lookup; keep it above `sweep_interval_ms` plus a sweep's drain) |
+| `max_staleness_ms` | 60000 on a new install; an upgrade keeps an install's own (liveness: how long a heartbeat, or a lease on Watch currency, vouches for the daemon; renewed every third of it) |
+| `max_projection_age_ms` | 93600000 on a new install; an upgrade keeps an install's own (freshness: each set's last lookup; keep it above `sweep_interval_ms` plus a sweep's drain) |
 | `empty_ttl_ms` | 60000 |
 | `max_containers_per_principal` | 100000 (a principal's own rows; what it reads through grant nodes is not counted) |
 | `max_containers_per_node` | 1000000 (a grant node's rows; over it the node is unavailable and its members read `RB503`) |
