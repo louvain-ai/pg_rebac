@@ -56,7 +56,7 @@ select pg_try_advisory_lock(1919050596, 1);
 select rebac.assert_leader(pg_backend_pid());
 select rebac.watch_restarted('z0');
 select rebac.watch_opening();
-select rebac.watch_alive();
+select rebac.watch_alive(null, true);
 select rebac.watch_lost(now());
 select rebac.invalidate_closure('test');
 select rebac.accept_closure();

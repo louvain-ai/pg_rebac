@@ -1866,3 +1866,33 @@ async fn a_daemon_refuses_what_it_does_not_carry() {
         "says which: {said}"
     );
 }
+
+/// An upgraded install keeps its previous max_projection_age_ms (0.4's default: 1 hour = 3,600,000 ms). The new
+/// daily sweep default (86,400,000 ms) is above that bound, so rebacd refuses to start until the operator either
+/// raises the bound or shortens sweep_interval_ms.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_daemon_refuses_a_sweep_interval_at_or_above_freshness_bound() {
+    if !enabled() {
+        return;
+    }
+    let url = fresh_db("rebac_it_sweep_bound").await;
+    let (db, conn) = tokio_postgres::connect(&url, tokio_postgres::NoTls)
+        .await
+        .unwrap();
+    tokio::spawn(conn);
+    db.batch_execute(
+        "update rebac.config set value = '3600000' where key = 'max_projection_age_ms'",
+    )
+    .await
+    .unwrap();
+    let (refused, said) = refused_at_start(&url, None, "", &["run"]).await;
+    assert!(
+        refused,
+        "refuses daily sweep against a 1-hour freshness bound"
+    );
+    assert!(
+        said.contains("sweep_interval_ms (86400000)")
+            && said.contains("max_projection_age_ms (3600000)"),
+        "names both values: {said}"
+    );
+}

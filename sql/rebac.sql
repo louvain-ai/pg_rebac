@@ -2173,10 +2173,10 @@ $$;
 
 drop function if exists rebac.resend_revocations(bigint, bigint);
 
--- The slow backstop. Claimed by one replica per interval: re-projects every principal at sweep priority. Until 0.4 it
+-- The slow backstop. Claimed by one replica per interval: re-projects every principal at sweep priority. Until 0.5 it
 -- also re-sent every recent revocation once, blind, which could undo a grant made since by someone else; Watch now
--- re-sends only what a late write of ours undid (rebac.apply_watch). `settle_ms` and `requeue` are kept for 0.3
--- daemons and ignored; `requeued` is always 0.
+-- re-sends only what a late write of ours undid (rebac.apply_watch). `settle_ms` and `requeue` are kept for 0.4 and
+-- earlier daemons and ignored; `requeued` is always 0.
 create or replace function rebac.sweep(interval_ms bigint, settle_ms bigint, requeue boolean default true)
 returns table (requeued bigint, principals bigint)
 language plpgsql volatile as $$
@@ -2325,21 +2325,26 @@ language sql volatile as $$
 $$;
 
 -- The stream is connected and every change it delivered is applied: the applied position is current as of `at` (the
--- time the daemon read SpiceDB's head when it confirms a catch-up, else now), and the daemon vouches that it stays
--- current for max_staleness_ms unless it says otherwise (rebac.watch_lost).
+-- time the daemon read SpiceDB's head when it confirms a catch-up, else now). When `leased` is true (only a daemon
+-- that ends the lease on drop via rebac.watch_lost and on reopen via rebac.watch_opening asks for one), the daemon
+-- vouches that the stream stays current for max_staleness_ms unless it says otherwise. Called without `leased` (as a
+-- 0.4 or earlier daemon does), no lease is set and any standing lease is cleared, so Watch grace stays strict.
 drop function if exists rebac.watch_alive();
-create or replace function rebac.watch_alive(at timestamptz default null) returns void
+drop function if exists rebac.watch_alive(timestamptz);
+create or replace function rebac.watch_alive(at timestamptz default null, leased boolean default false) returns void
 language sql volatile as $$
   update rebac.watch_state set watched_at = now(),
     current_at = greatest(current_at, least(coalesce(at, now()), now())),
-    current_until = now() + coalesce(rebac.setting('max_staleness_ms'), '0')::bigint * interval '1 millisecond'
+    current_until = case when leased and coalesce(rebac.setting('max_staleness_ms'), '0')::bigint > 0
+                         then now() + rebac.setting('max_staleness_ms')::bigint * interval '1 millisecond'
+                         else null end
   where scope = 'watch_applied'
 $$;
 
 -- The stream stopped being current (it ended, failed to apply a message, or lost the leader lock): end the lease.
 -- `at` is the last moment the daemon knew the stream was current, which the grace then runs from: not now, since a
--- stream can fall behind before it drops. Without one (a 0.3 daemon calls it so), currency stays where it was. A
--- stream that never caught up holds no lease, and its replay never counts as currency.
+-- stream can fall behind before it drops. Without one, currency stays where it was. A stream that never caught up holds
+-- no lease, and its replay never counts as currency.
 drop function if exists rebac.watch_lost();
 create or replace function rebac.watch_lost(at timestamptz default null) returns void
 language sql volatile as $$

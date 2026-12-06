@@ -68,6 +68,7 @@ pub fn parse(rev: &str) -> Option<Revision> {
         })
         .collect::<Option<Vec<u64>>>()?;
     xips.sort_unstable();
+    xips.dedup();
     Some(Revision::Snapshot { xmin, xmax, xips })
 }
 
@@ -362,6 +363,10 @@ mod tests {
         let rev =
             parse(&STANDARD.encode([0x08, 0xab, 0x07, 0x10, 0x06, 0x1a, 0x01, 0x00])).unwrap();
         assert_eq!(rev, snap(945, &[939]));
+        // Duplicate xips are deduplicated so `knows_more` never over-counts in-progress transactions.
+        let dup = parse(&STANDARD.encode([0x08, 0xab, 0x07, 0x10, 0x06, 0x1a, 0x02, 0x00, 0x00]))
+            .unwrap();
+        assert_eq!(dup, snap(945, &[939]));
     }
 
     #[test]

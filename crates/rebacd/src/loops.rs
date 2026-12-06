@@ -485,7 +485,7 @@ async fn mark_caught_up(ctx: &Ctx, opened: std::time::Instant) -> anyhow::Result
     let since_ms = opened.elapsed().as_secs_f64() * 1000.0;
     crate::leader::fenced_execute(
         ctx,
-        "select rebac.watch_alive(now() - $1 * interval '1 millisecond')",
+        "select rebac.watch_alive(now() - $1 * interval '1 millisecond', true)",
         &[&since_ms],
     )
     .await?;
@@ -716,7 +716,8 @@ async fn beat(ctx: &Ctx, checkpoint: Option<String>) -> anyhow::Result<()> {
     let mut db = ctx.pool.get().await?;
     let tx = db.transaction().await?;
     crate::leader::assert_leader(ctx, &tx).await?;
-    tx.execute("select rebac.watch_alive()", &[]).await?;
+    tx.execute("select rebac.watch_alive(null, true)", &[])
+        .await?;
     known_current(ctx, std::time::Instant::now());
     if let Some(position) = checkpoint {
         for index in &ctx.indexes {
@@ -905,6 +906,8 @@ pub async fn closure_loop(ctx: Arc<Ctx>, mut stop: watch::Receiver<bool>) {
                     return anyhow::Ok(());
                 }
             }
+            // Clear `last` before rechecking so a failed rebuild retries on the next tick without waiting for a kick.
+            last = None;
             let outcome = crate::closure::recheck(&ctx).await?;
             tracing::info!(?outcome, "closure re-checked");
             unsupported = outcome == crate::closure::Recheck::Unsupported;

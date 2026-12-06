@@ -67,7 +67,7 @@ pub struct Config {
     /// `rebac.write` are in force at commit, Watch applies the rest as delivered, and a refresh whose lookup is
     /// unchanged writes nothing. Must be below `max_projection_age_ms`.
     pub sweep_interval_ms: i64,
-    /// Ignored since 0.4, when the blind re-send of recent revocations it timed was removed; still accepted so that
+    /// Ignored since 0.5, when the blind re-send of recent revocations it timed was removed; still accepted so that
     /// existing configuration files load.
     pub sweep_settle_ms: i64,
     /// Follow SpiceDB's Watch and apply changes made outside `rebac.write` (revocations narrowed at once). On, reads
@@ -175,5 +175,15 @@ impl Config {
                 self.spicedb_token_env
             )
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Config;
+
+    #[test]
+    fn defaults_match_documented_daily_sweep() {
+        assert_eq!(Config::default().sweep_interval_ms, 86_400_000);
     }
 }

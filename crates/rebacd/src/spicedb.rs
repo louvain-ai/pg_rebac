@@ -586,7 +586,7 @@ async fn bounded<T>(
 
 #[cfg(test)]
 mod tests {
-    use super::{reach, Reach};
+    use super::{object, reach, subject, Reach};
     use std::net::IpAddr;
 
     fn ips(list: &[&str]) -> Vec<IpAddr> {
@@ -601,5 +601,21 @@ mod tests {
         assert_eq!(reach(&ips(&["10.0.0.5", "203.0.113.7"])), Reach::Public);
         assert_eq!(reach(&ips(&["203.0.113.7"])), Reach::Public);
         assert_eq!(reach(&[]), Reach::Public);
+    }
+
+    #[test]
+    fn object_and_subject_parse_references() {
+        let o = object("container:acme/c1").unwrap();
+        assert_eq!(o.object_type, "container");
+        assert_eq!(o.object_id, "acme/c1");
+        assert!(object("missing_colon").is_err());
+
+        let s = subject("group:acme/eng#member").unwrap();
+        assert_eq!(s.object.as_ref().unwrap().object_type, "group");
+        assert_eq!(s.object.as_ref().unwrap().object_id, "acme/eng");
+        assert_eq!(s.optional_relation, "member");
+
+        let plain = subject("user:acme/ana").unwrap();
+        assert_eq!(plain.optional_relation, "");
     }
 }
