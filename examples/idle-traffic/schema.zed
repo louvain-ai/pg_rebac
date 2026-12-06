@@ -1,0 +1,15 @@
+definition user {}
+definition workspace {
+  relation member: user
+  relation admin: user
+}
+definition group {
+  relation member: user
+}
+definition container {
+  relation workspace: workspace
+  relation parent: container
+  relation member: user | group#member | user:*
+  relation editor: user
+  permission view = member + editor + workspace->admin + parent->view
+}

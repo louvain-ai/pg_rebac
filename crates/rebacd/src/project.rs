@@ -55,6 +55,9 @@ impl From<anyhow::Error> for ProjectError {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Projected {
     pub containers: i32,
+    /// SpiceDB answered as it did when the set was last projected, and nothing changed it since: only the lookup's
+    /// time moved (`rebac.confirm`).
+    pub unchanged: bool,
     /// Subjects SpiceDB refused to parse: each contributes nothing (fail closed for that identity).
     pub rejected: usize,
     /// Ids SpiceDB returned under another tenant's prefix: dropped.
@@ -210,6 +213,14 @@ pub async fn refresh_one(
         &[&tenant, &principal],
     )
     .await?;
+    // Before the subjects are read: a subject unlinked from here on makes rebac.project store nothing.
+    let subjects_seen: Option<i64> = if ctx.config.mode == Mode::Live {
+        tx.query_one("select rebac.begin_refresh($1, $2)", &[&tenant, &principal])
+            .await?
+            .get(0)
+    } else {
+        None
+    };
     let pending: BTreeSet<String> = tx
         .query(
             "select rebac.pending_revoked($1, $2)",
@@ -248,25 +259,43 @@ pub async fn refresh_one(
         .await?
         .map(|n| n.into_iter().filter(|x| !left.contains(x)).collect());
     let containers: Vec<String> = found.into_iter().filter(|c| !pending.contains(c)).collect();
+    let digest = lookup_digest(&containers, nodes.as_deref());
     let target = match ctx.config.mode {
         Mode::Live => "live",
         Mode::Shadow => "shadow",
     };
-    stats.containers = tx
-        .query_one(
-            "select rebac.project($1, $2, $3, $4, $5, $6, $7)",
-            &[
-                &tenant,
-                &principal,
-                &containers,
-                &token,
-                &target,
-                &looked_up_at,
-                &nodes,
-            ],
+    let confirmed: Option<i32> = if ctx.config.mode == Mode::Live {
+        tx.query_one(
+            "select rebac.confirm($1, $2, $3, $4, $5)",
+            &[&tenant, &principal, &digest, &token, &looked_up_at],
         )
         .await?
-        .get(0);
+        .get(0)
+    } else {
+        None
+    };
+    if let Some(n) = confirmed {
+        stats.containers = n;
+        stats.unchanged = true;
+    } else {
+        stats.containers = tx
+            .query_one(
+                "select rebac.project($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+                &[
+                    &tenant,
+                    &principal,
+                    &containers,
+                    &token,
+                    &target,
+                    &looked_up_at,
+                    &nodes,
+                    &digest,
+                    &subjects_seen,
+                ],
+            )
+            .await?
+            .get(0);
+    }
     tx.commit().await?;
     if stats.rejected > 0 || stats.foreign > 0 {
         tracing::warn!(
@@ -276,4 +305,85 @@ pub async fn refresh_one(
         );
     }
     Ok(stats)
+}
+
+/// The SHA-256 of one lookup: its containers and, when grant nodes are on, its memberships, both in order. Each id is
+/// length-prefixed, so no two lookups encode alike. `rebac.confirm` skips a projection only when this matches the
+/// digest stored by the last one, so it is a cryptographic hash, never a checksum.
+#[must_use]
+pub fn lookup_digest(containers: &[String], nodes: Option<&[String]>) -> Vec<u8> {
+    fn list(hash: &mut ring::digest::Context, ids: &[String]) {
+        hash.update(&(ids.len() as u64).to_be_bytes());
+        for id in ids {
+            hash.update(&(id.len() as u64).to_be_bytes());
+            hash.update(id.as_bytes());
+        }
+    }
+    let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
+    list(&mut hash, containers);
+    if let Some(nodes) = nodes {
+        hash.update(b"nodes");
+        list(&mut hash, nodes);
+    }
+    hash.finish().as_ref().to_vec()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::lookup_digest;
+
+    fn ids(xs: &[&str]) -> Vec<String> {
+        xs.iter().map(|x| (*x).to_string()).collect()
+    }
+
+    /// The digest's bytes, pinned: SHA-256 over the count, then each id's length and bytes (lengths as 64-bit
+    /// big-endian), for ids in byte order. `rebac.confirm` compares a digest stored by one release with one computed
+    /// by the next, so the encoding may never drift.
+    #[test]
+    fn a_lookup_digest_is_the_canonical_set_digest() {
+        let hex = |d: Vec<u8>| d.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        assert_eq!(
+            hex(lookup_digest(&ids(&["B", "a", "é"]), None)),
+            "c9b977b8cda4abd38dbdcf7785f64326d22ab7b22e111b24cb22f1a680391b83"
+        );
+        assert_eq!(
+            hex(lookup_digest(&[], None)),
+            "af5570f5a1810b7af78caf4bc70a660f0df51e42baf91d4de5b2328de0e83dfc"
+        );
+    }
+
+    #[test]
+    fn a_lookup_digest_tells_apart_what_a_projection_would() {
+        let base = lookup_digest(&ids(&["a", "b"]), Some(&ids(&["#group:eng#member"])));
+        assert_eq!(base.len(), 32);
+        assert_eq!(
+            base,
+            lookup_digest(&ids(&["a", "b"]), Some(&ids(&["#group:eng#member"])))
+        );
+        assert_ne!(
+            base,
+            lookup_digest(&ids(&["a"]), Some(&ids(&["#group:eng#member"]))),
+            "a container fewer"
+        );
+        assert_ne!(
+            base,
+            lookup_digest(&ids(&["a", "b"]), Some(&[])),
+            "a membership fewer"
+        );
+        assert_ne!(
+            base,
+            lookup_digest(&ids(&["a", "b"]), None),
+            "memberships not looked up"
+        );
+        assert_ne!(
+            lookup_digest(&ids(&["ab"]), None),
+            lookup_digest(&ids(&["a", "b"]), None),
+            "ids are delimited"
+        );
+        assert_ne!(
+            lookup_digest(&ids(&["a"]), Some(&ids(&["b"]))),
+            lookup_digest(&ids(&["a", "b"]), Some(&[])),
+            "containers and memberships are delimited"
+        );
+    }
 }

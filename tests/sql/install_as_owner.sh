@@ -42,8 +42,11 @@ trap 'cleanup; psql "$base/postgres" -qAt -c "drop owned by '"$daemon"' cascade"
 psql -v ON_ERROR_STOP=1 -qAt "$owner_url" >/dev/null <<SQL
 grant usage on schema rebac to $daemon;
 grant select, insert, update, delete on all tables in schema rebac to $daemon;
+revoke all on rebac.session_principal, rebac.narrow_hook from $daemon;
 grant usage, select on all sequences in schema rebac to $daemon;
 grant execute on all functions in schema rebac to $daemon;
+revoke all on function rebac.set_principal(text, text), rebac.session_readable_set(),
+  rebac.subject_unlinked(), rebac.apply_storage(text), rebac.use_storage(text) from $daemon;
 SQL
 daemon_url="postgres://$daemon:daemon@$hostpart/$db"
 psql -v ON_ERROR_STOP=1 -qAt "$daemon_url" >/dev/null <<'SQL'
@@ -52,6 +55,12 @@ select rebac.watch_required(true);
 select pg_try_advisory_lock(1919050596, 1);
 select rebac.assert_leader(pg_backend_pid());
 select rebac.watch_restarted('z0');
+select rebac.watch_opening();
+select rebac.watch_alive(null, true);
+select rebac.watch_lost(now());
+select rebac.invalidate_closure('test');
+select rebac.accept_closure();
+select * from rebac.storages();
 select rebac.project('acme', 'ana', array['handbook'], 'z0', 'live', now());
 select * from rebac.claim_relay(10, 10, 10);
 select * from rebac.claim_refresh(10, 1000);

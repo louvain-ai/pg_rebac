@@ -246,17 +246,22 @@ from SpiceDB, and `rebacd verify --all-tenants --shadow` compares the two and fa
 - **Row-level security, if you want it.** `rebac.enable_rls(table, column)` generates a restrictive policy over the
   readable set, and `rebac.rls_bypasses(table)` lists every role and view that reads the table without it.
 - **Two bounds, both failing closed (`RB503`).**
-  - *Liveness*: the daemon has heartbeated within `max_staleness_ms` (default 5000). It beats only while it can
-    reach both SpiceDB and Postgres. This proves the daemon is up, not that any set is current.
-  - *Freshness*: the SpiceDB lookup behind this principal's set began within `max_projection_age_ms` (default one
-    hour, above the daemon's 15-minute sweep, which re-projects everyone). A set of unknown age is never read.
+  - *Liveness*: the daemon has heartbeated within `max_staleness_ms` (default 60,000). A beat is a lease, renewed
+    every third of that, and only while the daemon can reach both SpiceDB and Postgres. This proves the daemon is up,
+    not that any set is current.
+  - *Freshness*: the SpiceDB lookup behind this principal's set began within `max_projection_age_ms` (default 26
+    hours, above the daemon's daily sweep, which re-projects everyone). A set of unknown age is never read.
     `rebac.freshness()` reports the oldest lookup per tenant.
-- **The daemon, `rebacd`.** It:
+- **The daemon, `rebacd`.** It sleeps until Postgres notifies it of work (LISTEN) and renews its leases every
+  20 seconds, so an idle deployment ran 47 transactions in two minutes where 0.3.1 ran 2,873
+  ([`examples/idle-traffic`](examples/idle-traffic/)), and it:
   - relays the outbox to SpiceDB in order, revocations first, without letting one tenant wait behind another, and
     quarantines a row SpiceDB refuses on its own;
-  - refreshes principals at least as fresh as the write that queued them;
+  - refreshes principals at least as fresh as the write that queued them, and writes nothing for a lookup whose
+    SHA-256 matches the one the set was projected from;
   - backfills a tenant from ReadRelationships and LookupResources;
-  - re-sends each recent revocation once from a sweep;
+  - revokes again a grant of its own that SpiceDB committed after its revocation (a relay that froze mid-write),
+    recognised on Watch by the deployment id it signs its writes with, and never touches anyone else's;
   - applies SpiceDB's Watch, so a revocation written straight to SpiceDB is narrowed as it is delivered, or reads
     fail closed (G10);
   - derives the relations that can change the permission from the SpiceDB schema itself, and refuses a schema it

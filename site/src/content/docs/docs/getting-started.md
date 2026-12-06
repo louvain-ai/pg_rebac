@@ -138,11 +138,21 @@ owner on Postgres 14 to 17, with and without pgvector, beside `pg_stat_statement
 create role rebacd login password '…';
 grant usage on schema rebac to rebacd;
 grant select, insert, update, delete on all tables in schema rebac to rebacd;
+revoke all on rebac.session_principal, rebac.narrow_hook from rebacd;
 grant usage, select on all sequences in schema rebac to rebacd;
 grant execute on all functions in schema rebac to rebacd;
+revoke all on function rebac.set_principal(text, text), rebac.session_readable_set(),
+  rebac.subject_unlinked(), rebac.apply_storage(text), rebac.use_storage(text) from rebacd;
 ```
 
-Re-run the grants after an upgrade that adds tables or functions.
+Re-run the grants after an upgrade that adds tables or functions. During a rolling upgrade while an earlier daemon still
+runs on its previous grants, its fail-closed calls (`rebac.invalidate_closure`, `rebac.watch_restarted`) continue to
+succeed without waiting for the new grants.
+
+If the role has a connection limit, it must hold every daemon at once: each opens up to `refresh_concurrency + 8`
+connections (12 by default), and a `rebacd build` or `verify` beside them up to 4. `rebacd run` refuses to start under
+a limit smaller than `daemons × (refresh_concurrency + 8) + 4`, counting the daemons already running, and says what it
+needs.
 
 Narrowing stages its work in temporary tables, so the daemon's role and every role that writes relationships through
 `rebac.write` need `TEMP` on the database. Postgres grants it to PUBLIC by default; where a hardening revokes it (the
@@ -159,8 +169,8 @@ transaction pooler that lock belongs to whichever server connection took it.
 ## A first readable set
 
 In a deployment, the `rebacd` daemon fills the projection from SpiceDB and heartbeats. Reads fail closed when the
-heartbeat is older than `max_staleness_ms` (5,000 by default), and when a principal's set was looked up longer ago
-than `max_projection_age_ms` (one hour). To try the SQL on its own, turn both bounds off and project a principal by
+heartbeat is older than `max_staleness_ms` (60,000 by default), and when a principal's set was looked up longer ago
+than `max_projection_age_ms` (26 hours). To try the SQL on its own, turn both bounds off and project a principal by
 hand with `rebac.project`, the same entry point the daemon uses:
 
 ```sql

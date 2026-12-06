@@ -96,7 +96,10 @@ closed. `POST /lookup` re-projects the principal and any of its nodes a read wou
 The principal is your application's notion of a reader. A principal's name must not start with `#`, which marks a
 grant node: reading as one is `RB400`. By default it reads as the SpiceDB subject
 `user:<tenant>/<principal>`. Rows in `rebac.subject` add more subjects, such as a linked chat identity, and only rows
-marked `trusted` count. A principal reads as the union of its subjects.
+marked `trusted` count. A principal reads as the union of its subjects. Unlinking one (deleting its row, or
+untrusting it) fails the principal closed (`RB503`) at once and queues its refresh first, since what that subject
+was granted is still among the principal's rows until SpiceDB is asked again. Linking one reads narrower until the
+refresh that follows.
 
 `rebac.retire(tenant, principal)` makes a principal read nothing, whatever SpiceDB holds, and no refresh can grow it
 back. `rebac.unretire` queues it for a fresh projection.

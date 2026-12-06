@@ -85,7 +85,7 @@ after the fact is how a vector search returns too few rows: take the top k, drop
 narrow reader gets little or nothing back.
 
 pg_rebac mirrors the permission into Postgres, so the fence applies before the `order by` and the `limit`, in the
-same plan as pgvector or full-text search. A SpiceDB outage costs at most the liveness bound (5 s), then reads
+same plan as pgvector or full-text search. A SpiceDB outage costs at most the liveness bound (a minute), then reads
 fail closed. It does not replace SpiceDB's check API for writes, and it does not evaluate caveats.
 
 ## What happens when SpiceDB or rebacd is down?
@@ -93,11 +93,11 @@ fail closed. It does not replace SpiceDB's check API for writes, and it does not
 Reads fail closed, with bounds you set:
 
 - a revocation through `rebac.write` is in force at commit whether SpiceDB and the daemon are up or not;
-- the daemon heartbeats while it reaches SpiceDB and Postgres; with no beat for `max_staleness_ms` (5 s), every read
-  is `RB503`;
+- the daemon heartbeats while it reaches SpiceDB and Postgres, each beat a lease; with no beat for `max_staleness_ms`
+  (a minute), every read is `RB503`;
 - if only the Watch stream drops, a principal still reads while Watch was current, or its own lookup began, within
   `watch_grace_ms` (5 s); the rest are `RB503` until Watch is back or `POST /lookup` re-projects them;
-- a set whose lookup is older than `max_projection_age_ms` (one hour) is `RB503`.
+- a set whose lookup is older than `max_projection_age_ms` (26 hours, above the daily sweep) is `RB503`.
 
 Run two or more daemons for availability: one leads (Watch, the closure check, the sweep), and another takes over
 within 2 s of a clean stop, or about 25 s after its host dies ([rebacd](/docs/rebacd/#several-daemons)).
@@ -108,7 +108,7 @@ A revocation through `rebac.write` is in force when its transaction commits. A r
 leaves the projection as Watch delivers it, or reads fail closed. A grant shows up after the relay delivers it and a
 refresh runs, which looks up `at_least_as_fresh` the zedtoken SpiceDB wrote it at. That default can be served up to
 SpiceDB's revision quantization (5 s) before a later delete, so a relayed arrow or group revocation may briefly regrow
-until the sweep re-sends it; `consistency = "fully_consistent"` closes that window
+until the refresh its delivery queues at the delete's token; `consistency = "fully_consistent"` closes that window
 ([consistency](/docs/concepts/consistency/)).
 
 ## Can a role read a fenced table without the fence?

@@ -22,10 +22,12 @@ pub mod google {
 }
 
 pub mod backfill;
+pub mod cli;
 pub mod closure;
 pub mod config;
 pub mod db;
 pub mod http;
+pub mod index;
 pub mod leader;
 pub mod logs;
 pub mod loops;
@@ -35,6 +37,7 @@ pub mod revision;
 pub mod spicedb;
 pub mod tls;
 pub mod verify;
+pub mod wake;
 
 /// Everything a loop needs.
 pub struct Ctx {
@@ -47,13 +50,33 @@ pub struct Ctx {
     /// The Watch stream is caught up and has applied every message it delivered (`GET /metrics` reports it; reads judge
     /// a dropped stream per principal, in `rebac.watch_ok`).
     pub watch_current: std::sync::atomic::AtomicBool,
+    /// The last moment this daemon knew the stream was current (caught up, a message applied, the lease renewed):
+    /// where the grace runs from when the stream stops being current (`rebac.watch_lost`).
+    pub watch_current_at: std::sync::Mutex<Option<std::time::Instant>>,
     /// The backend pid of the connection holding the leader lock, or 0 when this daemon does not lead.
     pub leader_pid: std::sync::atomic::AtomicI32,
+    /// What wakes each loop (`crate::wake`).
+    pub wake: wake::Wake,
+    /// How long a heartbeat or a Watch renewal vouches for: `max_staleness_ms`, as the last beat returned it.
+    pub lease_ms: std::sync::atomic::AtomicU64,
+    /// The indexes this daemon keeps beside the projection (`crate::index`): none in this repository's build.
+    pub indexes: Vec<std::sync::Arc<dyn index::Index>>,
 }
 
 impl Ctx {
     pub async fn connect(config: config::Config) -> anyhow::Result<Self> {
-        let pool = db::pool(&config.database_url()?, config.refresh_concurrency + 6)?;
+        Self::connect_with(config, Vec::new()).await
+    }
+
+    /// [`Ctx::connect`] for a daemon that carries `indexes`.
+    pub async fn connect_with(
+        config: config::Config,
+        indexes: Vec<std::sync::Arc<dyn index::Index>>,
+    ) -> anyhow::Result<Self> {
+        let pool = db::pool(
+            &config.database_url()?,
+            db::connections_per_daemon(config.refresh_concurrency) - 2,
+        )?;
         let spicedb = spicedb::SpiceDb::connect_with(
             &config.spicedb_endpoint,
             &config.spicedb_token()?,
@@ -64,7 +87,21 @@ impl Ctx {
             },
         )
         .await?;
-        let projection = db::Projection::load(&pool.get().await?).await?;
+        let db = pool.get().await?;
+        let projection = db::Projection::load(&db).await?;
+        let writer: String = db
+            .query_one("select rebac.setting('deployment_id')", &[])
+            .await?
+            .get(0);
+        let spicedb = spicedb.signed_by(writer);
+        let lease_ms: i64 = db
+            .query_one(
+                "select coalesce(rebac.setting('max_staleness_ms'), '0')::bigint",
+                &[],
+            )
+            .await?
+            .get(0);
+        drop(db);
         Ok(Self {
             config,
             pool,
@@ -72,7 +109,20 @@ impl Ctx {
             projection,
             closure_kick: tokio::sync::Notify::new(),
             watch_current: std::sync::atomic::AtomicBool::new(false),
+            watch_current_at: std::sync::Mutex::new(None),
             leader_pid: std::sync::atomic::AtomicI32::new(0),
+            wake: wake::Wake::default(),
+            lease_ms: std::sync::atomic::AtomicU64::new(u64::try_from(lease_ms).unwrap_or(0)),
+            indexes,
         })
+    }
+
+    /// How often this daemon renews its leases (`crate::wake::renew_every`).
+    #[must_use]
+    pub fn renew_every(&self) -> std::time::Duration {
+        wake::renew_every(
+            self.lease_ms.load(std::sync::atomic::Ordering::Relaxed),
+            self.config.heartbeat_ms,
+        )
     }
 }

@@ -1378,6 +1378,7 @@ dependencies = [
  "prost-types",
  "protox",
  "rebac-schema",
+ "ring",
  "rustls",
  "rustls-pemfile",
  "serde",

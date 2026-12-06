@@ -13,7 +13,7 @@ select * from rebac.status();
 
 | Column | What it tells you |
 |---|---|
-| `heartbeat_age_ms` | Liveness: age of the newest daemon heartbeat. Reads fail closed past `max_staleness_ms`. |
+| `heartbeat_age_ms` | Liveness: age of the newest daemon heartbeat, renewed every third of `max_staleness_ms`. Reads fail closed past `max_staleness_ms`. |
 | `stale` | Whether reads are failing closed on liveness right now. It says nothing about Watch (see below). |
 | `pending_outbox` | Relationship writes not yet delivered to SpiceDB. |
 | `quarantined` | Rows SpiceDB refused, held with their error for a person to look at. |

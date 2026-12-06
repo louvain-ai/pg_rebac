@@ -16,7 +16,8 @@ force at commit, and nothing fails open while it is built.
    principal's own rows are promoted into a node when the same set recurs across enough principals.
 4. **Incremental sweeps.** Watch is exact, so the sweep becomes the backstop it was meant to be: it re-projects the
    principals whose lookups are oldest, a slice per interval, instead of everyone each time. At 100,000 principals a
-   full sweep takes about 80 minutes against the 15-minute default today (`projection-scale.md`).
+   full sweep takes about 80 minutes (`projection-scale.md`); 0.5 makes the sweep daily and writes nothing for an
+   unchanged lookup, which leaves the lookups themselves as the cost.
 5. **Intersection, then exclusion.** Intersection needs narrowing to skip its still-held rule for intersected
    relations; exclusion needs a polarity per relation, so that adding a tuple to the subtracted side narrows.
    Design: [`schema-depth.md`](schema-depth.md).

@@ -21,6 +21,9 @@
 //! another granted relation holds), `.all()` (removing a tuple can grant), caveats, expiring relationships, a wildcard
 //! on a relation reached through an arrow, a subject set that is itself a permission or holds further subject sets
 //! (nested groups), and an arrow more than one hop away.
+//!
+//! [`closure_with`] is the same derivation for a storage that can keep more shapes narrow than the projection
+//! ([`Shapes`]): one that flattens nested groups accepts a set relation whose members are further subject sets.
 
 mod parse;
 
@@ -173,6 +176,28 @@ pub fn closure(
     resource_type: &str,
     permission: &str,
 ) -> Result<Vec<ViewRelation>, ClosureError> {
+    closure_with(schema, resource_type, permission, Shapes::default())
+}
+
+/// The shapes a storage keeps narrow beyond the projection's. The default is the projection's own.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Shapes {
+    /// A subject set whose members are further subject sets (nested groups): each is a `set` relation too. Only a
+    /// storage that flattens them can narrow a removal deep in the nesting at commit.
+    pub nested_sets: bool,
+}
+
+/// [`closure`] for a storage that keeps `shapes` narrow.
+///
+/// # Errors
+///
+/// As [`closure`].
+pub fn closure_with(
+    schema: &Schema,
+    resource_type: &str,
+    permission: &str,
+    shapes: Shapes,
+) -> Result<Vec<ViewRelation>, ClosureError> {
     let root = schema
         .definitions
         .get(resource_type)
@@ -189,6 +214,7 @@ pub fn closure(
         out: BTreeSet::new(),
         refused: vec![],
         seen: BTreeSet::new(),
+        nested_sets: shapes.nested_sets,
     };
     walk.name(resource_type, permission, None);
     if walk.refused.is_empty() {
@@ -208,6 +234,7 @@ struct Walk<'a> {
     out: BTreeSet<ViewRelation>,
     refused: Vec<Refusal>,
     seen: BTreeSet<(String, String, Option<String>)>,
+    nested_sets: bool,
 }
 
 impl Walk<'_> {
@@ -303,21 +330,27 @@ impl Walk<'_> {
             );
             return;
         };
-        for a in types {
-            if a.relation.is_some() || a.wildcard || a.caveat.is_some() || a.expiration {
-                self.refuse(
-                    format!("{ty}#{rel}"),
-                    "a subject set's members must be plain object types (no nested sets, wildcards or caveats)",
-                );
-            }
-        }
-        self.out.insert(ViewRelation {
+        let set = ViewRelation {
             resource_type: ty.to_string(),
             relation: rel.to_string(),
             kind: Kind::Set,
             target_type: None,
             through: None,
-        });
+        };
+        if !self.out.insert(set) {
+            return;
+        }
+        for a in types {
+            let plain = !a.wildcard && a.caveat.is_none() && !a.expiration;
+            match &a.relation {
+                None if plain => {}
+                Some(inner) if plain && self.nested_sets => self.subject_set(at, &a.type_name, inner),
+                _ => self.refuse(
+                    format!("{ty}#{rel}"),
+                    "a subject set's members must be plain object types (no nested sets, wildcards or caveats)",
+                ),
+            }
+        }
     }
 
     fn expr(&mut self, ty: &str, name: &str, e: &Expr, through: Option<&str>) {

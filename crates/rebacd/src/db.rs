@@ -15,6 +15,50 @@ pub fn pool(url: &str, size: usize) -> anyhow::Result<Pool> {
     Ok(Pool::builder(mgr).max_size(size).build()?)
 }
 
+/// The connections one daemon opens at most: its pool (`refresh_concurrency` lookups and six for the loops), the leader
+/// lock's connection and the LISTEN connection.
+#[must_use]
+pub fn connections_per_daemon(refresh_concurrency: usize) -> usize {
+    refresh_concurrency + 6 + 2
+}
+
+/// What a `rebacd build` or `verify` run beside the daemons opens at once, at most.
+pub const CLI_CONNECTIONS: usize = 4;
+
+/// The LISTEN connection's `application_name`: one per running daemon, which is how a starting daemon counts the
+/// others.
+pub const LISTEN_APPLICATION: &str = "rebacd-listen";
+
+/// Refuse to start under a role whose connection limit cannot hold every daemon's connections (those already running,
+/// counted by their LISTEN connection, and this one) and a build or verify beside them. A limit too small does not fail
+/// at once: it fails later, when a pool grows or a verify cannot connect, so it is refused here. A superuser, or a role
+/// with no limit, is not limited.
+pub async fn check_connection_limit(
+    db: &impl deadpool_postgres::GenericClient,
+    per_daemon: usize,
+) -> anyhow::Result<()> {
+    let row = db
+        .query_one(
+            "select r.rolname::text, r.rolconnlimit, r.rolsuper,
+                    (select count(*) from pg_stat_activity a where a.usename = r.rolname and a.application_name = $1)
+             from pg_roles r where r.rolname = current_user",
+            &[&LISTEN_APPLICATION],
+        )
+        .await?;
+    let (role, limit, superuser, others): (String, i32, bool, i64) =
+        (row.get(0), row.get(1), row.get(2), row.get(3));
+    let daemons = usize::try_from(others).unwrap_or(0) + 1;
+    let need = daemons * per_daemon + CLI_CONNECTIONS;
+    if !superuser && limit >= 0 && usize::try_from(limit).unwrap_or(0) < need {
+        anyhow::bail!(
+            "role {role}'s connection limit is {limit}: {daemons} daemon(s) open up to {per_daemon} connections each, \
+             and a build or verify beside them up to {CLI_CONNECTIONS}; raise it to at least {need} \
+             (alter role {role} connection limit {need})"
+        );
+    }
+    Ok(())
+}
+
 /// What is projected, read from `rebac.config`. `subject_type` is a comma-separated list; the first is the default,
 /// the type a principal named without one reads as.
 #[derive(Debug, Clone)]

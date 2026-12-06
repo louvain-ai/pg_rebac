@@ -29,17 +29,19 @@ select t.eq((select array_agg(c order by c) from rebac.readable_set('alice', arr
 select rebac.mark_unavailable('acme', 'bob', 'lookup_failed');
 select t.raises($$ select * from rebac.readable_set('bob') $$, 'RB503', 'an unavailable principal');
 
--- Stale: no heartbeat within the bound fails every read closed. Back-dated, not slept.
-update rebac.watch_state set heartbeat_at = clock_timestamp() - interval '6 seconds';
-select t.raises($$ select * from rebac.readable_set('alice') $$, 'RB503', 'stale past 5 s');
-update rebac.watch_state set heartbeat_at = clock_timestamp() - interval '4 seconds';
-select t.eq(t.set_of('alice'), array['c1', 'c2'], 'fresh within 5 s');
+-- Stale: no heartbeat within the bound fails every read closed. A beat is a lease of max_staleness_ms (a minute by
+-- default). Back-dated, not slept.
+select t.eq(rebac.heartbeat('*'), 60000::bigint, 'a beat says how long it vouches, so the daemon renews at a third of it');
+update rebac.watch_state set heartbeat_at = clock_timestamp() - interval '61 seconds';
+select t.raises($$ select * from rebac.readable_set('alice') $$, 'RB503', 'stale past the lease');
+update rebac.watch_state set heartbeat_at = clock_timestamp() - interval '59 seconds';
+select t.eq(t.set_of('alice'), array['c1', 'c2'], 'live within the lease');
 delete from rebac.watch_state;
 select t.raises($$ select * from rebac.readable_set('alice') $$, 'RB503', 'no heartbeat at all');
 -- The bound can be turned off (a deployment with a static source).
 update rebac.config set value = '0' where key = 'max_staleness_ms';
 select t.eq(t.set_of('alice'), array['c1', 'c2'], 'staleness off');
-update rebac.config set value = '5000' where key = 'max_staleness_ms';
+update rebac.config set value = '60000' where key = 'max_staleness_ms';
 select t.beat();
 
 -- Retired reads nothing, and a projection cannot grow it back.

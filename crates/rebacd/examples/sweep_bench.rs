@@ -122,9 +122,34 @@ async fn fresh_db(pg: &str, name: &str) -> Result<String, Error> {
     Ok(url)
 }
 
-/// Backfill, then one sweep: (backfill seconds, lookups worked, sweep seconds). A lookup that fails (SpiceDB ends a
-/// connection at its maximum age) is retried by the refresh queue, as in production, and counted in the sweep.
-async fn sweep(ctx: &Ctx, concurrency: usize) -> Result<(f64, usize, f64), Error> {
+/// What a stretch of work wrote: rows (inserted, updated or deleted, in this database) and bytes of WAL (the cluster's).
+#[derive(Debug, Clone, Copy)]
+struct Written {
+    rows: i64,
+    wal: i64,
+}
+
+/// Rows written to this database so far, and the WAL position, after the statistics of every connection have reached
+/// the cumulative views (a backend reports them at most once a second).
+async fn written_so_far(ctx: &Ctx) -> Result<(i64, String), Error> {
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    let row = ctx
+        .pool
+        .get()
+        .await?
+        .query_one(
+            "select tup_inserted + tup_updated + tup_deleted, pg_current_wal_insert_lsn()::text
+             from pg_stat_database where datname = current_database()",
+            &[],
+        )
+        .await?;
+    Ok((row.get(0), row.get(1)))
+}
+
+/// Backfill, then one sweep: (backfill seconds, lookups worked, sweep seconds, what the sweep wrote). A lookup that
+/// fails (SpiceDB ends a connection at its maximum age) is retried by the refresh queue, as in production, and counted
+/// in the sweep. The sets do not change between the backfill and the sweep, the sweep's usual case.
+async fn sweep(ctx: &Ctx, concurrency: usize) -> Result<(f64, usize, f64, Written), Error> {
     let started = Instant::now();
     backfill::backfill(ctx, TENANT).await?;
     let backfill_s = started.elapsed().as_secs_f64();
@@ -133,6 +158,7 @@ async fn sweep(ctx: &Ctx, concurrency: usize) -> Result<(f64, usize, f64), Error
         .await?
         .batch_execute("delete from rebac.sweep_claim; select rebac.sweep(1, 0, false)")
         .await?;
+    let (rows_before, wal_before) = written_so_far(ctx).await?;
     let started = Instant::now();
     let mut worked = 0;
     loop {
@@ -156,7 +182,23 @@ async fn sweep(ctx: &Ctx, concurrency: usize) -> Result<(f64, usize, f64), Error
             }
         }
     }
-    Ok((backfill_s, worked, started.elapsed().as_secs_f64()))
+    let sweep_s = started.elapsed().as_secs_f64();
+    let (rows_after, wal_after) = written_so_far(ctx).await?;
+    let wal: i64 = ctx
+        .pool
+        .get()
+        .await?
+        .query_one(
+            "select pg_wal_lsn_diff($1::text::pg_lsn, $2::text::pg_lsn)::bigint",
+            &[&wal_after, &wal_before],
+        )
+        .await?
+        .get(0);
+    let written = Written {
+        rows: rows_after - rows_before,
+        wal,
+    };
+    Ok((backfill_s, worked, sweep_s, written))
 }
 
 async fn daemon(endpoint: &str, concurrency: usize, pg: &str, nodes: &str) -> Result<Ctx, Error> {
@@ -218,7 +260,7 @@ async fn main() -> Result<(), Error> {
 
     for nodes in ["off", "on"] {
         let ctx = daemon(&endpoint, concurrency, &pg, nodes).await?;
-        let (backfill_s, worked, sweep_s) = sweep(&ctx, concurrency).await?;
+        let (backfill_s, worked, sweep_s, written) = sweep(&ctx, concurrency).await?;
         let row = ctx
             .pool
             .get()
@@ -233,7 +275,10 @@ async fn main() -> Result<(), Error> {
         let per_s = f64::from(u32::try_from(worked)?) / sweep_s;
         println!(
             "node_grants={nodes:3}: backfill {backfill_s:.1} s; sweep of {worked} lookups {sweep_s:.1} s \
-             ({per_s:.0} per second); rebac.readable {rows} rows, {mb} MB; memberships {members}"
+             ({per_s:.0} per second), writing {} rows and {} kB of WAL; rebac.readable {rows} rows, {mb} MB; \
+             memberships {members}",
+            written.rows,
+            written.wal / 1000
         );
     }
     Ok(())

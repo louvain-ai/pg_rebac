@@ -36,7 +36,7 @@ select t.eq((select array_agg(c order by c) from rebac.readable_set('ana', array
 select t.raises($$ select * from rebac.readable_set('#group:eng#member') $$, 'RB400', 'a node name is refused');
 
 -- Freshness per node: the set is as old as its oldest lookup.
-update rebac.principal_state set looked_up_at = now() - interval '2 hours' where principal = '#group:eng#member';
+update rebac.principal_state set looked_up_at = now() - interval '27 hours' where principal = '#group:eng#member';
 select t.raises($$ select * from rebac.readable_set('bo') $$, 'RB503', 'a stale node fails its members closed');
 select t.eq((select array_agg(x) from rebac.stale_nodes('acme', 'bo') x), array['#group:eng#member'],
             'POST /lookup knows to re-project it');

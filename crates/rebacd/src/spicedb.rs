@@ -70,6 +70,23 @@ pub struct SpiceDb {
     schema: SchemaServiceClient<Svc>,
     watch: WatchServiceClient<Svc>,
     consistency: Consistency,
+    /// Every write carries this as transaction metadata (`pg_rebac`), and Watch hands it back, so a change SpiceDB
+    /// committed for this deployment is told apart from one made by anyone else ([`SpiceDb::wrote`]).
+    writer: Option<String>,
+}
+
+/// The transaction metadata key a write is signed with.
+const WRITER_KEY: &str = "pg_rebac";
+
+/// The revision a read is answered at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum At<'a> {
+    /// The configured consistency: at least as fresh as this token, when there is one.
+    Configured(Option<&'a str>),
+    /// Exactly the revision this token names, so the answer can be compared with something read at that revision.
+    Exactly(&'a str),
+    /// SpiceDB's latest (fully consistent).
+    Latest,
 }
 
 /// One relationship write.
@@ -81,7 +98,8 @@ pub struct TupleOp {
     pub subject: String,
 }
 
-fn object(r: &str) -> Result<pb::ObjectReference, Status> {
+/// `type:id`, as SpiceDB's object reference.
+pub fn object(r: &str) -> Result<pb::ObjectReference, Status> {
     let (t, id) = r
         .split_once(':')
         .ok_or_else(|| Status::invalid_argument("not a type:id reference"))?;
@@ -91,7 +109,8 @@ fn object(r: &str) -> Result<pb::ObjectReference, Status> {
     })
 }
 
-fn subject(r: &str) -> Result<pb::SubjectReference, Status> {
+/// `type:id` or `type:id#relation`, as SpiceDB's subject reference.
+pub fn subject(r: &str) -> Result<pb::SubjectReference, Status> {
     let (obj, rel) = match r.split_once('#') {
         Some((o, rel)) => (o, rel.to_string()),
         None => (r, String::new()),
@@ -217,17 +236,41 @@ impl SpiceDb {
             schema: SchemaServiceClient::with_interceptor(channel.clone(), bearer.clone()),
             watch: WatchServiceClient::with_interceptor(channel, bearer),
             consistency,
+            writer: None,
         })
     }
 
-    fn consistency(&self, token: Option<&str>) -> pb::Consistency {
+    /// Sign every write with `writer` (this deployment's `rebac.config` `deployment_id`).
+    #[must_use]
+    pub fn signed_by(mut self, writer: impl Into<String>) -> Self {
+        self.writer = Some(writer.into());
+        self
+    }
+
+    /// Whether this deployment wrote the revision a Watch message reports: its metadata carries our signature.
+    #[must_use]
+    pub fn wrote(&self, msg: &pb::WatchResponse) -> bool {
+        let signed = msg
+            .optional_transaction_metadata
+            .as_ref()
+            .and_then(|m| m.fields.get(WRITER_KEY))
+            .and_then(|v| match &v.kind {
+                Some(prost_types::value::Kind::StringValue(s)) => Some(s.as_str()),
+                _ => None,
+            });
+        self.writer.is_some() && signed == self.writer.as_deref()
+    }
+
+    fn consistency(&self, at: At) -> pb::Consistency {
         use pb::consistency::Requirement;
-        let req = match (self.consistency, token) {
-            (Consistency::AtLeastAsFresh, Some(t)) if !t.is_empty() => {
-                Requirement::AtLeastAsFresh(pb::ZedToken {
-                    token: t.to_string(),
-                })
+        let token = |t: &str| pb::ZedToken {
+            token: t.to_string(),
+        };
+        let req = match (at, self.consistency) {
+            (At::Configured(Some(t)), Consistency::AtLeastAsFresh) if !t.is_empty() => {
+                Requirement::AtLeastAsFresh(token(t))
             }
+            (At::Exactly(t), _) => Requirement::AtExactSnapshot(token(t)),
             _ => Requirement::FullyConsistent(true),
         };
         pb::Consistency {
@@ -306,6 +349,15 @@ impl SpiceDb {
             .collect::<Result<Vec<_>, Status>>()?;
         let msg = pb::WriteRelationshipsRequest {
             updates,
+            optional_transaction_metadata: self.writer.as_ref().map(|w| prost_types::Struct {
+                fields: [(
+                    WRITER_KEY.to_string(),
+                    prost_types::Value {
+                        kind: Some(prost_types::value::Kind::StringValue(w.clone())),
+                    },
+                )]
+                .into(),
+            }),
             ..Default::default()
         };
         let mut perms = self.perms.clone();
@@ -326,8 +378,27 @@ impl SpiceDb {
         token: Option<&str>,
         deadline: Duration,
     ) -> Result<Vec<String>, Status> {
+        self.lookup_resources_at(
+            resource_type,
+            permission,
+            subject_ref,
+            At::Configured(token),
+            deadline,
+        )
+        .await
+    }
+
+    /// [`SpiceDb::lookup_resources`] at the revision `at` names.
+    pub async fn lookup_resources_at(
+        &self,
+        resource_type: &str,
+        permission: &str,
+        subject_ref: &str,
+        at: At<'_>,
+        deadline: Duration,
+    ) -> Result<Vec<String>, Status> {
         let msg = pb::LookupResourcesRequest {
-            consistency: Some(self.consistency(token)),
+            consistency: Some(self.consistency(at)),
             resource_object_type: resource_type.into(),
             permission: permission.into(),
             subject: Some(subject(subject_ref)?),
@@ -364,7 +435,7 @@ impl SpiceDb {
         deadline: Duration,
     ) -> Result<Vec<String>, Status> {
         let msg = pb::LookupSubjectsRequest {
-            consistency: Some(self.consistency(token)),
+            consistency: Some(self.consistency(At::Configured(token))),
             resource: Some(object(resource)?),
             permission: permission.into(),
             subject_object_type: subject_type.into(),
@@ -401,16 +472,28 @@ impl SpiceDb {
         id_prefix: &str,
         deadline: Duration,
     ) -> Result<Vec<pb::Relationship>, Status> {
+        let filter = pb::RelationshipFilter {
+            resource_type: resource_type.into(),
+            optional_resource_id_prefix: id_prefix.into(),
+            ..Default::default()
+        };
+        self.read_matching(&filter, At::Configured(None), deadline)
+            .await
+    }
+
+    /// Page through every relationship `filter` matches, at the revision `at` names.
+    pub async fn read_matching(
+        &self,
+        filter: &pb::RelationshipFilter,
+        at: At<'_>,
+        deadline: Duration,
+    ) -> Result<Vec<pb::Relationship>, Status> {
         let mut out = Vec::new();
         let mut cursor: Option<pb::Cursor> = None;
         loop {
             let msg = pb::ReadRelationshipsRequest {
-                consistency: Some(self.consistency(None)),
-                relationship_filter: Some(pb::RelationshipFilter {
-                    resource_type: resource_type.into(),
-                    optional_resource_id_prefix: id_prefix.into(),
-                    ..Default::default()
-                }),
+                consistency: Some(self.consistency(at)),
+                relationship_filter: Some(filter.clone()),
                 optional_limit: PAGE,
                 optional_cursor: cursor.take(),
             };
@@ -503,7 +586,7 @@ async fn bounded<T>(
 
 #[cfg(test)]
 mod tests {
-    use super::{reach, Reach};
+    use super::{object, reach, subject, Reach};
     use std::net::IpAddr;
 
     fn ips(list: &[&str]) -> Vec<IpAddr> {
@@ -518,5 +601,21 @@ mod tests {
         assert_eq!(reach(&ips(&["10.0.0.5", "203.0.113.7"])), Reach::Public);
         assert_eq!(reach(&ips(&["203.0.113.7"])), Reach::Public);
         assert_eq!(reach(&[]), Reach::Public);
+    }
+
+    #[test]
+    fn object_and_subject_parse_references() {
+        let o = object("container:acme/c1").unwrap();
+        assert_eq!(o.object_type, "container");
+        assert_eq!(o.object_id, "acme/c1");
+        assert!(object("missing_colon").is_err());
+
+        let s = subject("group:acme/eng#member").unwrap();
+        assert_eq!(s.object.as_ref().unwrap().object_type, "group");
+        assert_eq!(s.object.as_ref().unwrap().object_id, "acme/eng");
+        assert_eq!(s.optional_relation, "member");
+
+        let plain = subject("user:acme/ana").unwrap();
+        assert_eq!(plain.optional_relation, "");
     }
 }

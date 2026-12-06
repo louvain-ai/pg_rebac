@@ -23,13 +23,13 @@ select rebac.watch_alive();
 select t.ok(t.ok_at('10 minutes'), 'Watch current: an old lookup reads');
 
 -- The stream dropped 10 s ago: sets looked up since still read; the rest fail closed past the 5 s grace.
-update rebac.watch_state set current_at = now() - interval '10 seconds' where scope = 'watch_applied';
+update rebac.watch_state set current_at = now() - interval '10 seconds', current_until = null where scope = 'watch_applied';
 select t.ok(t.ok_at('2 seconds'), 'looked up after the drop: still exact');
 select t.ok(not t.ok_at('20 seconds'), 'looked up before the drop, past the grace: RB503');
 select t.raises($$select rebac.watch_ok('acme', now() - interval '20 seconds')$$, 'RB503', 'raised as RB503');
 
 -- Within the grace after a drop, everyone still reads.
-update rebac.watch_state set current_at = now() - interval '3 seconds' where scope = 'watch_applied';
+update rebac.watch_state set current_at = now() - interval '3 seconds', current_until = null where scope = 'watch_applied';
 select t.ok(t.ok_at('20 seconds'), 'within the grace of the drop');
 
 -- watch_alive never moves current_at backwards, nor into the future.
@@ -40,7 +40,7 @@ select rebac.watch_alive(now() + interval '1 hour');
 select t.ok((select current_at <= now() from rebac.watch_state where scope = 'watch_applied'), 'nor into the future');
 
 -- The grace off, or Watch not required: no grace check.
-update rebac.watch_state set current_at = now() - interval '1 hour' where scope = 'watch_applied';
+update rebac.watch_state set current_at = now() - interval '1 hour', current_until = null where scope = 'watch_applied';
 update rebac.config set value = '0' where key = 'watch_grace_ms';
 select t.ok(t.ok_at('20 seconds'), 'watch_grace_ms 0 turns the check off');
 update rebac.config set value = '5000' where key = 'watch_grace_ms';
@@ -56,7 +56,7 @@ select t.ok(t.ok_at('0 seconds'), 'looked up after the gap');
 select t.beat();
 set rebac.tenant = 'acme';
 select rebac.watch_required(true);
-update rebac.watch_state set current_at = now() - interval '1 hour' where scope = 'watch_applied';
+update rebac.watch_state set current_at = now() - interval '1 hour', current_until = null where scope = 'watch_applied';
 select rebac.project('acme', 'old', array['c1'], 't', 'live', now() - interval '1 minute');
 select t.raises($$select * from rebac.readable_set('old')$$, 'RB503', 'a stale-Watch principal fails closed through readable_set');
 select rebac.project('acme', 'new', array['c1'], 't', 'live', now());

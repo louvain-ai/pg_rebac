@@ -26,7 +26,7 @@ REBAC_TEST_URL=postgres://postgres:rebac@127.0.0.1:55433 tests/sql/run.sh    # t
 cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test
 REBAC_IT=1 cargo test -p rebacd --test integration                           # the daemon against a real SpiceDB
 REBAC_IT=1 cargo test -p rebacd --test oracle                                # every set compared with SpiceDB's
-REBAC_TEST_URL=postgres://postgres:rebac@127.0.0.1:55433 tests/upgrade/run.sh  # the upgrade from 0.2.1
+REBAC_TEST_URL=postgres://postgres:rebac@127.0.0.1:55433 tests/upgrade/run.sh  # the upgrade from 0.2.1 (or any release in tests/upgrade/releases)
 ```
 
 - **A change to what a read returns ships with a test that fails without it.** The SQL tests are plain `psql` scripts

@@ -1,6 +1,8 @@
 //! The daemon against a real SpiceDB and a real Postgres (`docker compose up -d --wait` at the repo root).
 //! Runs only with `REBAC_IT=1`, and says SKIPPED loudly otherwise: a fence test that silently passes is worse than none.
 
+use futures::future::BoxFuture;
+use rebacd::index::{Asked, Change, Verdict};
 use rebacd::{
     backfill, closure,
     config::{Config, Mode},
@@ -82,6 +84,117 @@ fn config(url_env: &str, endpoint: &str, mode: Mode) -> Config {
         // The loops below are driven one by one; the leader test turns it on.
         leader_election: false,
         ..Config::default()
+    }
+}
+
+/// An index that keeps nothing and records what the applier hands it: the seam, seen from an index's side.
+#[derive(Default)]
+struct Recorder {
+    seen: std::sync::Mutex<Vec<String>>,
+}
+
+impl Recorder {
+    fn note(&self, what: String) {
+        self.seen.lock().unwrap().push(what);
+    }
+
+    /// Every message was asked about before its transaction and applied inside it, with the answer it was asked for,
+    /// and one of them was the change named.
+    fn handed_each_message_its_own_answer(&self, change: &str) {
+        let all = self.seen.lock().unwrap();
+        let seen: Vec<&String> = all
+            .iter()
+            .filter(|s| !s.starts_with("checkpoint "))
+            .collect();
+        assert!(!seen.is_empty(), "{change} reached the index");
+        for pair in seen.chunks(2) {
+            let [ask, apply] = pair else {
+                panic!("an ask without its apply: {seen:?}");
+            };
+            assert_eq!(
+                apply.strip_prefix("apply "),
+                ask.strip_prefix("ask "),
+                "{seen:?}"
+            );
+        }
+        assert!(
+            seen.iter().any(|s| s.starts_with("apply delete ")),
+            "{change} was one of them: {seen:?}"
+        );
+    }
+}
+
+impl rebacd::index::Index for Recorder {
+    fn name(&self) -> &'static str {
+        "recorder"
+    }
+
+    fn check_start<'a>(&'a self, _: &'a Ctx) -> BoxFuture<'a, anyhow::Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn ask<'a>(
+        &'a self,
+        _: &'a Ctx,
+        change: &'a Change<'a>,
+    ) -> BoxFuture<'a, anyhow::Result<Asked>> {
+        let what = format!(
+            "{} {}",
+            change.rows.ops.join(","),
+            change.token.unwrap_or("-")
+        );
+        self.note(format!("ask {what}"));
+        Box::pin(async move { Ok(Box::new(what) as Asked) })
+    }
+
+    fn apply<'a>(
+        &'a self,
+        _: &'a Ctx,
+        tx: &'a tokio_postgres::Transaction<'_>,
+        _: &'a Change<'a>,
+        asked: Asked,
+    ) -> BoxFuture<'a, anyhow::Result<()>> {
+        Box::pin(async move {
+            tx.query_one("select 1", &[]).await?;
+            let asked = asked.downcast::<String>().expect("its own answer");
+            self.note(format!("apply {asked}"));
+            Ok(())
+        })
+    }
+
+    fn checkpoint<'a>(
+        &'a self,
+        _: &'a tokio_postgres::Transaction<'_>,
+        position: &'a str,
+    ) -> BoxFuture<'a, anyhow::Result<()>> {
+        self.note(format!("checkpoint {position}"));
+        Box::pin(async { Ok(()) })
+    }
+
+    fn loops(
+        &self,
+        _: std::sync::Arc<Ctx>,
+        _: tokio::sync::watch::Receiver<bool>,
+    ) -> Vec<(&'static str, tokio::task::JoinHandle<()>)> {
+        Vec::new()
+    }
+
+    fn build<'a>(&'a self, _: &'a Ctx, _: &'a str) -> BoxFuture<'a, anyhow::Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn verify<'a>(
+        &'a self,
+        _: &'a Ctx,
+        _: &'a str,
+        _: Option<i64>,
+    ) -> BoxFuture<'a, anyhow::Result<Verdict>> {
+        Box::pin(async {
+            Ok(Verdict {
+                report: serde_json::Value::Null,
+                ok: true,
+            })
+        })
     }
 }
 
@@ -447,8 +560,8 @@ async fn the_daemon_end_to_end() {
         .unwrap();
     assert_eq!((d.extra_rows, d.missing_rows), (0, 0), "{d:?}");
 
-    // Heartbeat: beaten while SpiceDB answers, Watch stream or not; reads are fresh, and back-dated past 5 s they
-    // fail closed.
+    // Heartbeat: a lease, beaten while SpiceDB answers, Watch stream or not; reads are fresh, and back-dated past the
+    // lease (max_staleness_ms, a minute) they fail closed.
     watch_grace_is_per_principal(&ctx, &endpoint).await;
     let (stop_tx, stop) = tokio::sync::watch::channel(false);
     let hb = tokio::spawn(loops::heartbeat_loop(
@@ -483,9 +596,11 @@ async fn the_daemon_end_to_end() {
             .query("select * from rebac.readable_set('ana')", &[])
             .await
             .is_ok());
-        c.batch_execute("update rebac.watch_state set heartbeat_at = now() - interval '6 seconds'")
-            .await
-            .unwrap();
+        c.batch_execute(
+            "update rebac.watch_state set heartbeat_at = now() - interval '61 seconds'",
+        )
+        .await
+        .unwrap();
         let err = c
             .query("select * from rebac.readable_set('ana')", &[])
             .await
@@ -514,10 +629,15 @@ async fn the_daemon_end_to_end() {
         .await
         .unwrap();
     assert_eq!(set_of(&ctx, "acme", "ext").await, vec!["ext-doc"]);
+    // The applier hands every message to each index it carries: here one that records what it is handed.
+    let recorder = std::sync::Arc::new(Recorder::default());
     let wctx = std::sync::Arc::new(
-        Ctx::connect(config("REBAC_IT_DB", &endpoint, Mode::Live))
-            .await
-            .unwrap(),
+        Ctx::connect_with(
+            config("REBAC_IT_DB", &endpoint, Mode::Live),
+            vec![recorder.clone()],
+        )
+        .await
+        .unwrap(),
     );
     let (stop_tx, stop) = tokio::sync::watch::channel(false);
     let w = tokio::spawn(loops::watch_loop(wctx.clone(), stop));
@@ -575,6 +695,7 @@ async fn the_daemon_end_to_end() {
             .get(0);
         assert_eq!(n, 1, "recorded once, as applied from Watch");
     }
+    recorder.handed_each_message_its_own_answer("the external revocation");
 
     // A relayed write is ours: its echo on Watch is skipped, not applied twice.
     let before: i64 = ctx
@@ -650,6 +771,59 @@ async fn the_daemon_end_to_end() {
     assert_eq!(
         before, after,
         "the relay's own write is not taken for an external one"
+    );
+
+    // Withdraw ours only. A relay's grant that SpiceDB commits late, after our revocation of it, is ours (signed with
+    // this deployment's id) and is withdrawn; the same grant made by anyone else after the revocation stands.
+    sql(
+        &ctx,
+        "set rebac.tenant = 'acme'; select rebac.write('delete', 'container:acme/ours', 'member', 'user:acme/ext')",
+    )
+    .await;
+    relay::relay_once(&ctx).await.unwrap();
+    let late = [op(true, "container:acme/ours", "member", "user:acme/ext")];
+    ctx.spicedb
+        .write(&late, Duration::from_secs(2))
+        .await
+        .unwrap();
+    assert!(
+        until(
+            &ctx,
+            "select exists (select 1 from rebac.outbox where resource = 'container:acme/ours'
+               and op = 'delete' and origin = 'write' and synced_at is null)"
+        )
+        .await,
+        "Watch sees our late grant and writes our revocation again"
+    );
+    relay::relay_once(&ctx).await.unwrap();
+    project::refresh_one(&ctx, "acme", "ext", None, ctx.config.deadline())
+        .await
+        .unwrap();
+    assert!(
+        !set_of(&ctx, "acme", "ext")
+            .await
+            .contains(&"ours".to_string()),
+        "our late grant is withdrawn from SpiceDB"
+    );
+    s.write(&late, Duration::from_secs(2)).await.unwrap();
+    assert!(
+        until(
+            &ctx,
+            "select exists (select 1 from rebac.outbox where resource = 'container:acme/ours'
+               and op = 'touch' and origin = 'watch')"
+        )
+        .await,
+        "Watch applies the outside grant as theirs"
+    );
+    relay::relay_once(&ctx).await.unwrap();
+    project::refresh_one(&ctx, "acme", "ext", None, ctx.config.deadline())
+        .await
+        .unwrap();
+    assert!(
+        set_of(&ctx, "acme", "ext")
+            .await
+            .contains(&"ours".to_string()),
+        "a grant made directly in SpiceDB after our revocation stands"
     );
 
     // A disconnect: the stream stops (the daemon restarts), a revocation is made meanwhile, and the next stream resumes
@@ -735,8 +909,9 @@ async fn the_daemon_end_to_end() {
         "a stream reopened on an idle store is current at once: its stored position is the head"
     );
     eprintln!("idle reopen current after {:?}", reopened.elapsed());
-    // Current because the stored position reached the head, not because time passed: they are the same revision.
-    {
+    // Current because the stored position reached the head, not because time passed: they are the same revision. On the
+    // Postgres datastore a revision moves with every transaction on its server, so no store there is idle.
+    if std::env::var("REBAC_IT_SPICEDB_DB").is_err() {
         let c = ctx.pool.get().await.unwrap();
         let pos: String = c
             .query_one(
@@ -1162,6 +1337,7 @@ async fn the_daemon_end_to_end() {
     one_subject_type(&endpoint).await;
 
     one_leader(&ctx, &endpoint).await;
+    woken_by_a_commit(&ctx, &endpoint).await;
 
     the_lookup_endpoint(ctx).await;
 }
@@ -1317,6 +1493,68 @@ async fn watch_grace_is_per_principal(ctx: &Ctx, endpoint: &str) {
     stop_tx.send(true).unwrap();
     hb.await.unwrap();
     sql(ctx, "select rebac.watch_required(false)").await;
+}
+
+/// Woken by a commit, not by a timer. With every fallback an hour away, a write committed while the loops sleep is
+/// relayed, and the refresh its delivery queues is projected, within seconds: NOTIFY woke them.
+async fn woken_by_a_commit(ctx: &Ctx, endpoint: &str) {
+    let daemon = std::sync::Arc::new(
+        Ctx::connect(Config {
+            watch: false,
+            wake_fallback_ms: 3_600_000,
+            ..config("REBAC_IT_DB", endpoint, Mode::Live)
+        })
+        .await
+        .unwrap(),
+    );
+    let (stop_tx, stop) = tokio::sync::watch::channel(false);
+    let loops = [
+        tokio::spawn(rebacd::wake::listen_loop(daemon.clone(), stop.clone())),
+        tokio::spawn(loops::relay_loop(daemon.clone(), stop.clone())),
+        tokio::spawn(loops::refresh_loop(daemon.clone(), stop.clone())),
+    ];
+    let listening = || async {
+        ctx.pool
+            .get()
+            .await
+            .unwrap()
+            .query_one(
+                "select count(*) from pg_stat_activity where query like 'listen rebac_outbox%'",
+                &[],
+            )
+            .await
+            .unwrap()
+            .get::<_, i64>(0)
+            == 1
+    };
+    for _ in 0..100 {
+        if listening().await {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(listening().await, "the daemon listens");
+    // Let the passes the connection itself triggers finish, so what follows can only be woken by the commit.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    sql(
+        ctx,
+        "select rebac.heartbeat('*'); set rebac.tenant = 'acme';
+         select rebac.write('touch', 'container:acme/woken', 'member', 'user:acme/wren')",
+    )
+    .await;
+    let mut seen = vec![];
+    for _ in 0..150 {
+        seen = set_of(ctx, "acme", "wren").await;
+        if seen == ["woken"] {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(seen, ["woken"], "relayed and projected without a timer");
+    stop_tx.send(true).unwrap();
+    for l in loops {
+        l.await.unwrap();
+    }
 }
 
 /// One leader. Two daemons on one database: exactly one holds the lock; the other's Watch writes are refused by the
@@ -1488,4 +1726,173 @@ async fn only_one_leads_for(daemons: [&Ctx; 2], hold: Duration) {
         assert_eq!(leading, 1, "exactly one of two daemons leads");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+}
+
+/// Wait up to 10 s for `q`, a boolean query, to hold.
+async fn until(ctx: &Ctx, q: &str) -> bool {
+    for _ in 0..500 {
+        let c = ctx.pool.get().await.unwrap();
+        if c.query_one(q, &[]).await.unwrap().get::<_, bool>(0) {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    false
+}
+
+/// `rebacd <args>` with a rebac.toml that names `db` and the test SpiceDB (plus `extra` lines), as `role` with `password`
+/// when one is given. It must exit at once: what it exited with, and what it said.
+async fn refused_at_start(
+    db: &str,
+    login: Option<(&str, &str)>,
+    extra: &str,
+    args: &[&str],
+) -> (bool, String) {
+    let mut url = url::Url::parse(db).unwrap();
+    if let Some((role, password)) = login {
+        url.set_username(role).unwrap();
+        url.set_password(Some(password)).unwrap();
+    }
+    let endpoint =
+        std::env::var("REBAC_IT_SPICEDB").unwrap_or_else(|_| "http://127.0.0.1:50061".into());
+    static RUNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let run = RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("rebacd-refused-{}-{run}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let toml = dir.join("rebac.toml");
+    std::fs::write(
+        &toml,
+        format!(
+            "database_url_env = \"REBAC_REFUSED_DB\"\nspicedb_endpoint = \"{endpoint}\"\n\
+             spicedb_token_env = \"REBAC_IT_TOKEN\"\nlisten = \"127.0.0.1:0\"\n{extra}"
+        ),
+    )
+    .unwrap();
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_rebacd"))
+        .arg("--config")
+        .arg(&toml)
+        .args(args)
+        .env("REBAC_REFUSED_DB", url.as_str())
+        .env("REBAC_IT_TOKEN", KEY)
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut exited = None;
+    for _ in 0..300 {
+        if let Some(status) = child.try_wait().unwrap() {
+            exited = Some(status);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    if exited.is_none() {
+        child.kill().unwrap();
+    }
+    let out = child.wait_with_output().unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    (
+        exited.is_some_and(|s| !s.success()),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+/// A role whose connection limit cannot hold this daemon's connections, those of the daemons already running and a
+/// build or verify beside them: the daemon refuses to start, saying so, rather than leave a verify unable to connect.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_daemon_refuses_a_role_whose_connection_limit_is_too_small() {
+    if !enabled() {
+        return;
+    }
+    let url = fresh_db("rebac_it_connlimit").await;
+    let (db, conn) = tokio_postgres::connect(&url, tokio_postgres::NoTls)
+        .await
+        .unwrap();
+    tokio::spawn(conn);
+    db.batch_execute(
+        "do $$ begin if not exists (select 1 from pg_roles where rolname = 'rebacd_small') then
+           create role rebacd_small login password 'small'; end if; end $$;
+         alter role rebacd_small connection limit 6;
+         grant usage on schema rebac to rebacd_small;
+         grant select, insert, update, delete on all tables in schema rebac to rebacd_small;
+         grant usage, select on all sequences in schema rebac to rebacd_small;
+         grant execute on all functions in schema rebac to rebacd_small",
+    )
+    .await
+    .unwrap();
+    let (refused, said) =
+        refused_at_start(&url, Some(("rebacd_small", "small")), "", &["run"]).await;
+    assert!(refused, "it refuses to run, at once");
+    assert!(said.contains("connection limit"), "and says why: {said}");
+}
+
+/// This build carries no index. A storage installed in the database, or an index configured in rebac.toml, would not
+/// be kept by it, so it refuses to run, naming it; and a build or verify of an index it does not carry is refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_daemon_refuses_what_it_does_not_carry() {
+    if !enabled() {
+        return;
+    }
+    let url = fresh_db("rebac_it_uncarried").await;
+    let (refused, said) = refused_at_start(&url, None, "[index.other]\n", &["run"]).await;
+    assert!(refused, "an index configured and not carried");
+    assert!(
+        said.contains("[index.other]") && said.contains("carries: none"),
+        "says which: {said}"
+    );
+    for args in [
+        &["build", "--index", "other", "--tenant", "acme"][..],
+        &["verify", "--index", "other", "--tenant", "acme"][..],
+    ] {
+        let (refused, said) = refused_at_start(&url, None, "", args).await;
+        assert!(refused, "{} of an index not carried", args[0]);
+        assert!(
+            said.contains("carries no index named \"other\" (it carries: none)"),
+            "says so: {said}"
+        );
+    }
+    let (db, conn) = tokio_postgres::connect(&url, tokio_postgres::NoTls)
+        .await
+        .unwrap();
+    tokio::spawn(conn);
+    db.batch_execute(
+        "create function rebac.hook_other(event text) returns void language sql as $$ $$",
+    )
+    .await
+    .unwrap();
+    let (refused, said) = refused_at_start(&url, None, "", &["run"]).await;
+    assert!(refused, "a storage installed and not carried");
+    assert!(
+        said.contains("storage \"other\" is installed"),
+        "says which: {said}"
+    );
+}
+
+/// An upgraded install keeps its previous max_projection_age_ms (0.4's default: 1 hour = 3,600,000 ms). The new
+/// daily sweep default (86,400,000 ms) is above that bound, so rebacd refuses to start until the operator either
+/// raises the bound or shortens sweep_interval_ms.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_daemon_refuses_a_sweep_interval_at_or_above_freshness_bound() {
+    if !enabled() {
+        return;
+    }
+    let url = fresh_db("rebac_it_sweep_bound").await;
+    let (db, conn) = tokio_postgres::connect(&url, tokio_postgres::NoTls)
+        .await
+        .unwrap();
+    tokio::spawn(conn);
+    db.batch_execute(
+        "update rebac.config set value = '3600000' where key = 'max_projection_age_ms'",
+    )
+    .await
+    .unwrap();
+    let (refused, said) = refused_at_start(&url, None, "", &["run"]).await;
+    assert!(
+        refused,
+        "refuses daily sweep against a 1-hour freshness bound"
+    );
+    assert!(
+        said.contains("sweep_interval_ms (86400000)")
+            && said.contains("max_projection_age_ms (3600000)"),
+        "names both values: {said}"
+    );
 }
