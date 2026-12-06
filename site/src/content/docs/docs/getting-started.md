@@ -138,11 +138,16 @@ owner on Postgres 14 to 17, with and without pgvector, beside `pg_stat_statement
 create role rebacd login password '…';
 grant usage on schema rebac to rebacd;
 grant select, insert, update, delete on all tables in schema rebac to rebacd;
+revoke all on rebac.session_principal, rebac.narrow_hook from rebacd;
 grant usage, select on all sequences in schema rebac to rebacd;
 grant execute on all functions in schema rebac to rebacd;
+revoke all on function rebac.set_principal(text, text), rebac.session_readable_set(),
+  rebac.subject_unlinked(), rebac.apply_storage(text), rebac.use_storage(text) from rebacd;
 ```
 
-Re-run the grants after an upgrade that adds tables or functions.
+Re-run the grants after an upgrade that adds tables or functions. During a rolling upgrade while an earlier daemon still
+runs on its previous grants, its fail-closed calls (`rebac.invalidate_closure`, `rebac.watch_restarted`) continue to
+succeed without waiting for the new grants.
 
 If the role has a connection limit, it must hold every daemon at once: each opens up to `refresh_concurrency + 8`
 connections (12 by default), and a `rebacd build` or `verify` beside them up to 4. `rebacd run` refuses to start under

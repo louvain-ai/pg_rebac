@@ -109,7 +109,7 @@ watch             = true
 | `refresh_idle_ms` | 250 | The wait after a failed refresh pass; an idle worker waits for `rebac_refresh` or the next row's due time |
 | `wake_fallback_ms` | 600000 | The longest any loop sleeps without being woken |
 | `sweep_interval_ms` | 86400000 | How often the sweep re-projects everyone; the daemon refuses to start unless it is below `max_projection_age_ms` |
-| `sweep_settle_ms` | 300000 | Ignored since 0.4 (it timed a blind re-send of revocations, now removed); accepted so existing files load |
+| `sweep_settle_ms` | 300000 | Ignored since 0.5 (it timed a blind re-send of revocations, now removed); accepted so existing files load |
 | `closure_check_ms` | 10000 | How often the live schema is re-read for a closure change |
 | `watch_resume_max_age_ms` | 3600000 | The oldest Watch position resumed from; older restarts from head with a gap |
 | `watch_marker` | false | A reopened stream waits for a marker relationship it touches, not for the head revision |
@@ -294,7 +294,7 @@ closure mismatch also exits 2.
 
 A storage other than the projection ([Storages](/docs/storages/)) keeps an index beside it, and its daemon half is
 built into `rebacd`. This repository's build carries none. `rebacd run` refuses to start beside a storage installed in
-the database (`rebac.storage`) or configured in `rebac.toml` (`[index.<name>]`) that the build does not carry, naming
+the database (`rebac.storages()`) or configured in `rebac.toml` (`[index.<name>]`) that the build does not carry, naming
 it, because nothing would keep that index current. `rebacd build --index <name> --tenant <t>` and
 `rebacd verify --index <name> --tenant <t>` build and check one tenant's index; for an index the build does not
 carry they are refused, naming the ones it does.

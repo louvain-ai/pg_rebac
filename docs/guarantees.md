@@ -5,7 +5,9 @@
 1. **G1, the fence precedes the read.** Every row a query fenced by `rebac.readable_set` returns lies in a container
    that `rebac.readable` holds for one of the principal's holders, at the snapshot the query reads. A principal's
    holders are the principal itself and the grant nodes it reads through (below). No row is returned unless
-   `rebac.checked` has passed for that query. (A query that is empty for another reason may return empty without
+   `rebac.checked` has passed for that query (another storage installed beside the projection must enforce `rebac.checked`
+   or the same fail-closed checks: tenant, non-node principal, `rebac.daemon_ok`, `rebac.watch_ok`, retirement and
+   unlinked subjects). (A query that is empty for another reason may return empty without
    evaluating it.)
 
    **Grant nodes** (`node_grants = on`, the default). A grant to a subject set (`container#member@group:eng#member`)
@@ -39,8 +41,8 @@
    self-arrows.
    If a lock cannot be taken within `narrow_lock_timeout_ms`, the COMMIT fails; it never commits an unnarrowed
    revocation. Another storage installed beside the projection ([Storages](https://pgrebac.com/docs/storages/)) is
-   told of the revocation in the same commit, through its hook; a hook that fails, or one whose function is gone,
-   fails the COMMIT the same way (`tests/sql/24_storage.sql`).
+   told of the revocation in the same commit, through its owner-owned hook `rebac.hook_<name>(text)`; a hook that
+   fails, or a serving storage whose hook is gone (`RB503`), fails the COMMIT the same way (`tests/sql/24_storage.sql`).
 
    Three kinds of removal narrow EVERYONE who holds a container: an arrow tuple (a file leaving its space), a grant to a
    subject set and a wildcard grant. They name no principal, so the trigger holds the TENANT exclusively before it reads
@@ -167,9 +169,11 @@
       stream is not current, and reads are judged per principal (`rebac.watch_ok`, called by `rebac.checked`). A
       set is exact as of the later of its own lookup and the last time the stream was current (`current_at`, moved
       only by a caught-up stream, and dated to when the head was read). While caught up, the leader holds a lease on
-      currency (`current_until`), renewed every third of `max_staleness_ms` and ended (`rebac.watch_lost`, which
+      currency (`current_until`), requested with `rebac.watch_alive(..., leased => true)`, renewed every third of
+      `max_staleness_ms`, and ended (`rebac.watch_lost`, which
       dates `current_at` to the last moment the daemon knew the stream was current, not to the moment it noticed)
-      as soon as the stream stops being current; while the lease runs, every set reads. A leader that dies without
+      as soon as the stream stops being current; while the lease runs, every set reads. A 0.4 or earlier daemon calls
+      `rebac.watch_alive` without `leased => true`, so no lease is set and its Watch grace stays strict. A leader that dies without
       ending it leaves it standing at most `max_staleness_ms`, after which the grace applies as usual: that is the
       bound for a dead daemon, where a beat every second made it the grace. A new leader, or a daemon restarted, ends
       any lease still standing as its stream opens (`rebac.watch_opening`), before the replay. A set

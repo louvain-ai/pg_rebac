@@ -82,7 +82,7 @@ Both fail a read closed with `RB503`. They answer different questions.
 **Liveness** (`max_staleness_ms`, 60,000 by default). A heartbeat is a lease: the daemon writes one every third of
 the bound, only while it can reach both SpiceDB and Postgres, and once the newest beat is older than the bound, every
 read fails closed. A beat proves the daemon is up. It does not prove that any set is current. A longer lease means
-fewer writes (three a minute, against one a second before 0.4) and a longer wait before a dead daemon fails reads
+fewer writes (three a minute, against one a second before 0.5) and a longer wait before a dead daemon fails reads
 closed; revocations through `rebac.write` never wait on it.
 
 **Freshness** (`max_projection_age_ms`, 26 hours by default). Each principal's set carries `looked_up_at`, the

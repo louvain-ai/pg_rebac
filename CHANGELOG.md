@@ -11,12 +11,13 @@
   until the sweep is due (`rebac.sweep_due_ms`, new), and the closure check asks Postgres only when the schema text
   changed or something woke it. `wake_fallback_ms` (10 minutes) bounds any sleep. LISTEN, like the leader lock, needs
   a session, not a transaction-mode pooler. Over two idle minutes against SpiceDB in memory, 47 transactions, 24 rows written and
-  8.8 kB of WAL, where 0.3.1 took 2,873, 227 and 42.5 kB (`examples/idle-traffic`, new).
+  8.8 kB of WAL, where 0.3.1 (and 0.4.0, which polled the same way) took 2,873, 227 and 42.5 kB (`examples/idle-traffic`, new).
 - **The heartbeat is a lease.** `rebac.heartbeat` returns `max_staleness_ms`, and the daemon renews it every third
   of that while SpiceDB and Postgres answer, instead of writing every second. `max_staleness_ms` defaults to 60,000
-  on a new install (was 5,000; an existing install keeps its own, see Upgrading). Watch currency is a lease too (`watch_state.current_until`, new): a caught-up stream renews it at the
+  on a new install (was 5,000; an existing install keeps its own, see Upgrading). Watch currency is a lease too (`watch_state.current_until`, new): a caught-up stream that passes `leased => true` to `rebac.watch_alive` renews it at the
   same cadence and ends it the moment it stops being current (`rebac.watch_lost`, new); while it runs, every set
-  reads. A daemon that dies without ending its leases now fails reads closed within `max_staleness_ms`, where a beat
+  reads. Calling `rebac.watch_alive` without `leased => true` (as 0.4 and earlier daemons do) sets no lease, so Watch
+  grace stays strict during a rolling upgrade. A daemon that dies without ending its leases now fails reads closed within `max_staleness_ms`, where a beat
   a second made that 5 s; a stream that drops still fails its principals closed after `watch_grace_ms`. The leader
   watches its lock connection's task instead of querying it, and an idle store's Watch checkpoints are stored with
   the next renewal instead of one transaction each.
@@ -35,9 +36,10 @@
 - **Storages.** A read is answered by a storage, and the projection is the one this repository ships. The read
   functions (`rebac.readable_set` in both forms, `readable_by`, `breadth`, `version`, and `rebac.fence`, which
   `rebac.fenced_ids` probes through) are one-line wrappers over the storage in use, re-created by
-  `rebac.use_storage(s)` and re-applied at the end of `rebac.sql`. Another storage is a file of its own that registers
-  in `rebac.storage` with a hook, told of each revocation at commit (`rebac.storage_narrow`), a Watch gap, a stream
-  opening, a closure change, a re-run of `rebac.sql` and a switch to it (`rebac.storage_event`). Choosing a storage
+  `rebac.use_storage(s)` and re-applied at the end of `rebac.sql`. Another storage is a file of its own installed by
+  the schema owner, discovered via its hook function `rebac.hook_<name>(text)` (`rebac.storages()`), and told of each
+  revocation at commit (`narrow`), a Watch gap, a stream opening, a closure change, a re-run of `rebac.sql` and a
+  switch to it (`rebac.storage_event`, running with the caller's rights). Choosing a storage
   that is not installed, or one missing a read body, is refused in a sentence naming what is. Under the projection,
   nothing a read returns changes. See [Storages](https://pgrebac.com/docs/storages/).
 - **`rebacd::index::Index`**, the daemon's half of a storage: the Watch applier hands each index every message (asked
@@ -64,7 +66,8 @@
 - **A Watch lease no longer outlives its stream's currency.** A new leader, or a daemon restarted, ends any lease still
   standing as its stream opens (`rebac.watch_opening`, new), so reads are judged by the grace during the replay, as
   documented. `rebac.watch_lost` takes the last moment the daemon knew the stream was current and dates currency to
-  it, not to when the drop was noticed; called with no argument (a 0.3 daemon), it moves nothing.
+  it, not to when the drop was noticed; called with no argument, it moves nothing. `rebac.watch_alive` creates a lease
+  only when `leased => true` is passed, so a 0.4 or earlier daemon keeps strict Watch grace.
 
 - **`rebac.confirm` could keep a set narrower than SpiceDB.** A grant node refreshed between a member's subtraction
   against it and the member's stored versions, or a wildcard node cut to a mirror that later grew, left a digest that
@@ -100,8 +103,13 @@
   `update rebac.config set value = '60000' where key = 'max_staleness_ms';` and
   `update rebac.config set value = '93600000' where key = 'max_projection_age_ms';`.
 - Kept at one hour, `max_projection_age_ms` is below the new daily sweep, so `rebacd` refuses to start until either
-  the bound is raised as above or `sweep_interval_ms` in `rebac.toml` is set below it (the 0.3 default, 900,000). A 0.3
-  daemon keeps working against the SQL (its beat each second is a lease renewed early).
+  the bound is raised as above or `sweep_interval_ms` in `rebac.toml` is set below it (the 0.4 default, 900,000). A 0.4
+  (or 0.3) daemon keeps working against the SQL during a rolling upgrade: its beat each second is a lease renewed early,
+  its `watch_alive` calls create no Watch lease so Watch grace stays strict, and its `invalidate_closure` and
+  `watch_restarted` calls keep failing reads closed without requiring new grants first.
+- `rebac.narrow_hook` is now revoked from `PUBLIC`, and `rebac.narrow_seqs` executes only `(text, text[])` hook
+  functions owned by schema `rebac`'s owner. Tighten the daemon role's grants as shown in
+  [Getting started](https://pgrebac.com/docs/getting-started/#install-the-sql).
 
 ## 0.3.0
 
