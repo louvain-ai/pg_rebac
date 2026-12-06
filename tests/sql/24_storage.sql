@@ -1,6 +1,7 @@
 -- Storages: the projection is this file's own, and serves every read until another storage is installed and chosen.
--- A storage this file does not ship is a file of its own that registers in rebac.storage; here a toy one, `echo`,
--- whose reads are the projection's plus one container, and whose hook records every event it is told of.
+-- A storage this file does not ship is a file of its own, installed by the schema's owner, identified by its hook
+-- function rebac.hook_<name>(text); here a toy one, `echo`, whose reads are the projection's plus one container (gated
+-- on rebac.checked), and whose hook records every event it is told of.
 select t.fixture_relations();
 select t.beat();
 set rebac.tenant = 'acme';
@@ -14,32 +15,31 @@ exception when others then
 end $$;
 
 -- 1. Only the projection is installed, and choosing anything else is refused in a sentence that names what is.
-select t.eq((select array_agg(name order by name) from rebac.storage), array['projection'], 'the projection alone');
+select t.eq((select array_agg(x order by x) from rebac.storages() x), array['projection'], 'the projection alone');
 select t.raises($$ select rebac.use_storage('echo') $$, 'RB422', 'a storage that is not installed is refused');
 select t.eq(t.message_of($$ select rebac.use_storage('echo') $$),
             'rebac: no storage named "echo" is installed (installed: projection)', 'and says so, naming what is');
 select t.eq(t.set_of('ana'), array['c1', 'c2'], 'reads are the projection''s');
 
--- 2. Registered, with its hook, but its read bodies not created: still refused, naming what is missing.
+-- 2. Installed via its owner-owned hook, but its read bodies not created: still refused, naming what is missing.
 create table t.events (n serial primary key, event text not null);
 create table t.refused (event text primary key);
-create or replace function rebac.echo_hook(event text) returns void language plpgsql as $$
+create or replace function rebac.hook_echo(event text) returns void language plpgsql as $$
 begin
-  if exists (select 1 from t.refused r where r.event = echo_hook.event) then
+  if exists (select 1 from t.refused r where r.event = hook_echo.event) then
     raise exception 'echo refuses %', event;
   end if;
   insert into t.events (event) values (event);
 end $$;
-insert into rebac.storage (name, hook) values ('echo', 'rebac.echo_hook(text)');
 select t.raises($$ select rebac.use_storage('echo') $$, 'RB422', 'a storage missing its bodies is refused');
 select t.ok(t.message_of($$ select rebac.use_storage('echo') $$) like
-            'rebac: storage "echo" is registered but its SQL is not all installed (missing rebac.breadth_echo(text), %',
+            'rebac: storage "echo" is installed but its SQL is not all there (missing rebac.breadth_echo(text), %',
             'and names the bodies it lacks');
 select t.eq(t.set_of('ana'), array['c1', 'c2'], 'reads did not move');
 
--- 3. With its bodies, it serves once its hook agrees, and the choice is recorded.
+-- 3. With its bodies (enforcing rebac.checked), it serves once its hook agrees, and the choice is recorded.
 create function rebac.readable_set_echo(p text) returns setof text language sql stable as
-  $$ select * from rebac.readable_set_projection(p) union all select 'echoed' $$;
+  $$ select * from rebac.readable_set_projection(p) union all select 'echoed' where (select rebac.checked(p)) $$;
 create function rebac.readable_set_echo(p text, within text[]) returns setof text language sql stable as
   $$ select * from rebac.readable_set_projection(p, within) $$;
 create function rebac.readable_by_echo(p text, c text) returns boolean language sql stable as
@@ -58,6 +58,16 @@ select rebac.use_storage('echo');
 select t.eq((select array_agg(event order by n) from t.events), array['serve'], 'asked before the switch');
 select t.eq(t.set_of('ana'), array['c1', 'c2', 'echoed'], 'reads are its own');
 select t.eq(rebac.setting('storage'), 'echo', 'and the choice is recorded');
+delete from t.events;
+
+-- 3b. A storage enforces rebac.checked: unknown, retired, missing tenant, and closed states all fail closed.
+select t.raises($$ select * from rebac.readable_set('nobody') $$, 'RB404', 'unknown principal is RB404 under echo');
+select rebac.retire('acme', 'retired_one');
+select t.eq(t.set_of('retired_one'), '{}'::text[], 'a retired principal reads nothing under echo, never echoed');
+select rebac.invalidate_closure('echo_check');
+select t.raises($$ select * from rebac.readable_set('ana') $$, 'RB503', 'invalid closure fails closed under echo');
+select rebac.accept_closure();
+update rebac.closure_state set changed_at = '-infinity';
 delete from t.events;
 
 -- 4. A revocation's commit tells it, and a hook that refuses fails the commit: the revocation is not lost to it.
@@ -89,10 +99,10 @@ select t.eq((select array_agg(event order by n) from t.events), array['closure_c
 delete from t.events;
 select rebac.project('acme', 'ana', array['c1'], 'z3', 'live', now());   -- both fail ana's set closed until re-projected
 
--- 6. Re-running this file (an upgrade) tells it first, keeps it registered, and keeps reads on it.
+-- 6. Re-running this file (an upgrade) tells it first, keeps it installed, and keeps reads on it.
 \i :root/sql/rebac.sql
 select t.eq((select event from t.events order by n limit 1), 'reinstall', 'told before anything is replaced');
-select t.eq((select array_agg(name order by name) from rebac.storage), array['echo', 'projection'], 'still registered');
+select t.eq((select array_agg(x order by x) from rebac.storages() x), array['echo', 'projection'], 'still installed');
 select t.eq(t.set_of('ana'), array['c1', 'echoed'], 'and still serving');
 
 -- 7. An upgrade that adds a read body the storage's own file has not created yet: re-running this file completes, and
@@ -105,11 +115,15 @@ create function rebac.version_echo(p text) returns bigint language sql stable as
   $$ select rebac.version_projection(p) $$;
 select t.ok(rebac.version('ana') is not null, 'it serves once the storage creates it');
 
--- 8. Back to the projection, always allowed.
+-- 8. A serving storage whose hook is gone fails closed: a revocation cannot commit past a storage it cannot tell.
+drop function rebac.hook_echo(text);
+select t.raises($$ select t.revoke_now('container:acme/c1') $$, 'RB503', 'a serving storage whose hook is gone fails the revocation');
+select t.eq(t.set_of('ana'), array['c1', 'echoed'], 'and nothing was revoked past it');
+
+-- 9. Switching back to the projection is always allowed, and once projection serves, dropping a storage's hook
+--    cleanly uninstalls it.
 select rebac.use_storage('projection');
 select t.eq(t.set_of('ana'), array['c1'], 'the projection serves again, kept all along');
-
--- 9. A hook whose function is gone fails closed: a revocation cannot commit past a storage it cannot tell.
-drop function rebac.echo_hook(text);
-select t.raises($$ select t.revoke_now('container:acme/c1') $$, 'RB503', 'a hook that is gone fails the revocation');
-select t.eq(t.set_of('ana'), array['c1'], 'and nothing was revoked past it');
+select t.eq((select array_agg(x order by x) from rebac.storages() x), array['projection'], 'echo is gone once its hook is dropped');
+select t.revoke_now('container:acme/c1');
+select t.eq(t.set_of('ana'), '{}'::text[], 'and revocations commit cleanly under the projection');

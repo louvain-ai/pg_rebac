@@ -18,13 +18,13 @@
 -- "Never asked", "nothing" and "unavailable" are three different answers, and only "nothing" is an empty set.
 --
 -- Storages. A read is answered by a storage, and this file's is the projection. Another storage is a file of its own,
--- installed after this one, that registers itself in rebac.storage; rebac.use_storage switches the read functions to
--- it, and this file tells it, through its hook, of everything that can leave it behind (rebac.storage_event).
+-- installed after this one by the schema's owner, whose hook (rebac.hook_<name>) this file tells of everything that
+-- can leave it behind (rebac.storage_event); rebac.use_storage switches the read functions to it.
 --
--- Search paths. The four SECURITY DEFINER functions (rebac.set_principal, rebac.session_readable_set,
--- rebac.storage_narrow and the trigger rebac.subject_unlinked) pin `search_path = pg_catalog, pg_temp`. Every other
--- function runs with the caller's rights and leaves it alone, so that rebac.readable_set stays inlinable (a function
--- with a SET clause never is); each names its own objects `rebac.`-qualified.
+-- Search paths. The three SECURITY DEFINER functions (rebac.set_principal, rebac.session_readable_set and the trigger
+-- rebac.subject_unlinked) pin `search_path = pg_catalog, pg_temp`. Every other function runs with the caller's rights
+-- and leaves it alone, so that rebac.readable_set stays inlinable (a function with a SET clause never is); each names
+-- its own objects `rebac.`-qualified.
 
 create schema if not exists rebac;
 
@@ -307,19 +307,15 @@ alter table rebac.outbox add column if not exists narrowed text[];              
 alter table rebac.outbox add column if not exists narrowed_containers text[];                          -- 0.3.0
 alter table rebac.watch_state add column if not exists current_at timestamptz;                         -- 0.3.0
 alter table rebac.watch_state add column if not exists watch_required boolean not null default false;  -- 0.3.0
-alter table rebac.watch_state add column if not exists current_until timestamptz;                      -- 0.4.0
-alter table rebac.principal_state add column if not exists subjects_version bigint not null default 0;  -- 0.4.0
-alter table rebac.principal_state add column if not exists digest bytea;                               -- 0.4.0
-alter table rebac.principal_state add column if not exists digest_holders text;                       -- 0.4.0
+alter table rebac.watch_state add column if not exists current_until timestamptz;                      -- 0.5.0
+alter table rebac.principal_state add column if not exists subjects_version bigint not null default 0;  -- 0.5.0
+alter table rebac.principal_state add column if not exists digest bytea;                               -- 0.5.0
+alter table rebac.principal_state add column if not exists digest_holders text;                       -- 0.5.0
 
--- The storages that can answer a read: this file's projection, and any other a file of its own installed after this
--- one. That file creates the storage's read bodies (rebac.readable_set_<name> and the rest, as the projection's below)
--- and registers its HOOK, which rebac.storage_event calls with what happened. Only the owner writes this table.
-create table if not exists rebac.storage (
-  name text primary key check (name ~ '^[a-z][a-z0-9_]*$'),
-  hook regprocedure          -- a function of one text argument, the event; none for the projection, which needs none
-);
-insert into rebac.storage (name) values ('projection') on conflict (name) do nothing;
+-- Clean up any pre-release storage table or SECURITY DEFINER hook wrapper from an earlier development build.
+drop function if exists rebac.storage_narrow();
+drop table if exists rebac.storage;
+revoke all on rebac.narrow_hook from public;
 
 -- -------------------------------------------------------------------------------------------------------------------
 -- Identity helpers.
@@ -687,87 +683,106 @@ $$;
 -- storage's), so a statement is planned against one storage's body whole. Each stays an inlinable SQL function.
 -- rebac.use_storage switches them, and this file applies the stored choice here and again at its end.
 
--- Refuses a storage that is not registered, or whose six bodies are not all there, naming what is missing.
+-- The storages installed: the projection, and each other storage by its HOOK, a function rebac.hook_<name>(text) owned
+-- by the schema's owner. A storage is identified by code only the owner can create (no role the documented grants
+-- make can create a function in this schema), never by a row another role could write: what a storage runs is what its
+-- owner installed.
+create or replace function rebac.storages() returns setof text
+language sql stable as $$
+  select 'projection'
+  union all
+  select substr(p.proname, 6) from pg_catalog.pg_proc p join pg_catalog.pg_namespace n on n.oid = p.pronamespace
+  where n.nspname = 'rebac' and p.proname ~ '^hook_[a-z][a-z0-9_]*$' and p.proname <> 'hook_projection'
+    and p.prokind = 'f' and p.proargtypes = '25'::oidvector and p.proowner = n.nspowner
+  order by 1
+$$;
+
+-- Refuses a storage that is not installed, or whose six read bodies are not all there (and owned by the schema's owner),
+-- naming what is missing.
 create or replace function rebac.storage_installed(s text) returns void
 language plpgsql stable as $$
 declare missing text;
 begin
-  if not exists (select 1 from rebac.storage where name = s) then
+  if s is null or not exists (select 1 from rebac.storages() x where x = s) then
     raise exception 'rebac: no storage named "%" is installed (installed: %)', s,
-      (select string_agg(name, ', ' order by name collate "C") from rebac.storage) using errcode = 'RB422';
+      (select string_agg(x, ', ' order by x collate "C") from rebac.storages() x) using errcode = 'RB422';
   end if;
   select string_agg(f, ', ' order by f) into missing
   from unnest(array['readable_set_%1$s(text)', 'readable_set_%1$s(text,text[])', 'readable_by_%1$s(text,text)',
                     'breadth_%1$s(text)', 'version_%1$s(text)', 'fence_%1$s(text)']) b,
        lateral (select format('rebac.' || b, s) as f) x
-  where to_regprocedure(f) is null;
+  where not exists (
+    select 1 from pg_catalog.pg_proc p join pg_catalog.pg_namespace n on n.oid = p.pronamespace
+    where p.oid = to_regprocedure(f) and n.nspname = 'rebac' and p.proowner = n.nspowner);
   if missing is not null then
-    raise exception 'rebac: storage "%" is registered but its SQL is not all installed (missing %)', s, missing
+    raise exception 'rebac: storage "%" is installed but its SQL is not all there (missing %)', s, missing
       using errcode = 'RB422', hint = 'run the storage''s SQL file again';
   end if;
 end $$;
 
 -- Re-creates the read functions over storage `s`'s bodies. A body that does not exist yet (a re-run of this file
 -- before the storage's own file, in an upgrade that adds one) leaves its wrapper failing every call until it does:
--- closed, never another storage's answer. rebac.use_storage asks for every body before it switches.
+-- closed, never another storage's answer. rebac.use_storage asks for every body before it switches. The name is one
+-- rebac.storages() lists, and is quoted as an identifier besides.
 create or replace function rebac.apply_storage(s text) returns void
 language plpgsql volatile set check_function_bodies = off as $$
 begin
-  if not exists (select 1 from rebac.storage where name = s) then
+  if s is null or not exists (select 1 from rebac.storages() x where x = s) then
     perform rebac.storage_installed(s);   -- raises, naming what is installed
   end if;
   execute format($f$
     create or replace function rebac.readable_set(p text) returns setof text
-    language sql stable parallel safe rows 1000 as $b$ select * from rebac.readable_set_%1$s(p) $b$;
+    language sql stable parallel safe rows 1000 as $b$ select * from rebac.%1$I(p) $b$;
     create or replace function rebac.readable_set(p text, within text[]) returns setof text
-    language sql stable parallel safe rows 1000 as $b$ select * from rebac.readable_set_%1$s(p, within) $b$;
+    language sql stable parallel safe rows 1000 as $b$ select * from rebac.%1$I(p, within) $b$;
     create or replace function rebac.readable_by(p text, c text) returns boolean
-    language sql stable parallel safe as $b$ select rebac.readable_by_%1$s(p, c) $b$;
+    language sql stable parallel safe as $b$ select rebac.%2$I(p, c) $b$;
     create or replace function rebac.breadth(p text) returns integer
-    language sql stable as $b$ select rebac.breadth_%1$s(p) $b$;
+    language sql stable as $b$ select rebac.%3$I(p) $b$;
     create or replace function rebac.version(p text) returns bigint
-    language sql stable as $b$ select rebac.version_%1$s(p) $b$;
+    language sql stable as $b$ select rebac.%4$I(p) $b$;
     create or replace function rebac.fence(p text) returns table (keys text[], probe text, runs boolean)
-    language sql stable as $b$ select * from rebac.fence_%1$s(p) $b$;
-  $f$, s);
+    language sql stable as $b$ select * from rebac.%5$I(p) $b$;
+  $f$, 'readable_set_' || s, 'readable_by_' || s, 'breadth_' || s, 'version_' || s, 'fence_' || s);
 end $$;
 revoke all on function rebac.apply_storage(text) from public;
 -- `psql -f` runs this file statement by statement, so from here to its end, and for good if it stops on an error,
 -- reads come from the storage in use, never from another.
 select rebac.apply_storage(coalesce(rebac.setting('storage'), 'projection'));
 
--- Tell the storages that `event` happened: every registered hook in name order, or only storage `target`'s. A hook
--- that raises fails the statement that caused the event, so a revocation's commit fails rather than leave a storage
--- wider than the projection; so does a hook whose function is gone. The events: 'reinstall' (this file is about to
--- replace the functions that call hooks), 'narrow' (rebac.storage_narrow), 'watch_gap' (Watch restarted from head, its
--- position lost), 'watch_opening' (a stream opens, before it is caught up), 'closure_changed' (the closure was
--- invalidated), and 'serve' (rebac.use_storage is about to switch reads to it: it raises if it may not serve).
+-- Tell the storages that `event` happened: every installed storage's hook in name order, or only storage `target`'s.
+-- A hook runs with the rights of whoever caused the event (the writer at commit, the daemon for Watch and the closure,
+-- the owner running this file or rebac.use_storage), so it can do nothing its caller could not; a storage that must
+-- reach tables the writer cannot (to narrow its index at commit) does that, and only that, in a SECURITY DEFINER
+-- function of its own. A hook that raises fails the statement that caused the event, so a revocation's commit fails
+-- rather than leave a storage wider than the projection. The events: 'reinstall' (this file is about to replace the
+-- functions that call hooks), 'narrow' (a transaction that queued revocations commits: rebac.narrow_pending, before
+-- it moves the transaction's mark, so a storage reads the same outbox rows past the same mark), 'watch_gap' (Watch
+-- restarted from head, its position lost), 'watch_opening' (a stream opens, before it is caught up), 'closure_changed'
+-- (the closure was invalidated), and 'serve' (rebac.use_storage is about to switch reads to it: it raises if it may
+-- not serve). Every role may call it, as an older daemon's calls into this file do.
 create or replace function rebac.storage_event(event text, target text default null) returns void
 language plpgsql volatile as $$
 declare
-  s record;
-  fn text;
+  s text;
+  active text := coalesce(rebac.setting('storage'), 'projection');
 begin
-  for s in select name, hook from rebac.storage where hook is not null and (target is null or name = target)
-           order by name collate "C" loop
-    select format('%I.%I', n.nspname, p.proname) into fn
-    from pg_proc p join pg_namespace n on n.oid = p.pronamespace where p.oid = s.hook;
-    if fn is null then
-      raise exception 'rebac: storage "%"''s hook is gone', s.name
-        using errcode = 'RB503', hint = 'run the storage''s SQL file again';
-    end if;
-    execute format('select %s($1)', fn) using event;
+  -- Fail closed if the serving storage (or an explicit target) has lost its owner-owned hook: a revocation or Watch
+  -- event may never succeed past a storage it cannot reach.
+  if target is not null and target <> 'projection'
+     and not exists (select 1 from rebac.storages() x where x = target) then
+    raise exception 'rebac: storage "%"''s hook is gone', target
+      using errcode = 'RB503', hint = 'run the storage''s SQL file again';
+  end if;
+  if target is null and active <> 'projection'
+     and not exists (select 1 from rebac.storages() x where x = active) then
+    raise exception 'rebac: storage "%"''s hook is gone', active
+      using errcode = 'RB503', hint = 'run the storage''s SQL file again';
+  end if;
+  for s in select x from rebac.storages() x where x <> 'projection' and (target is null or x = target)
+           order by x collate "C" loop
+    execute format('select rebac.%I($1::text)', 'hook_' || s) using event;
   end loop;
-end $$;
-revoke all on function rebac.storage_event(text, text) from public;
-
--- 'narrow', from rebac.narrow_pending at commit, before it moves the transaction's mark, so that a storage reads the
--- same outbox rows past the same mark. It runs as the owner and anyone may call it: it tells a storage only that the
--- calling transaction queued revocations, and a storage may only narrow by them.
-create or replace function rebac.storage_narrow() returns void
-language plpgsql volatile security definer set search_path = pg_catalog, pg_temp as $$
-begin
-  perform rebac.storage_event('narrow');
 end $$;
 
 -- Switch the read functions to storage `s` and record it. The storage's hook is asked first ('serve') and may refuse.
@@ -1556,14 +1571,27 @@ begin
   where s.n_containers = 0 and s.state = 'projected'
   on conflict (tenant, principal) do update set checked_at = now();
 
-  for rec_h in select fn from rebac.narrow_hook loop
+  for rec_h in
+    select h.fn, n.nspname, p.proname, p.proowner, p.prokind, p.provariadic, p.proargtypes, rn.nspowner
+    from rebac.narrow_hook h
+    left join pg_catalog.pg_proc p on p.oid = h.fn
+    left join pg_catalog.pg_namespace n on n.oid = p.pronamespace
+    cross join (select nspowner from pg_catalog.pg_namespace where nspname = 'rebac') rn
+  loop
+    if rec_h.proname is null or rec_h.proowner <> rec_h.nspowner
+       or rec_h.prokind <> 'f' or rec_h.provariadic <> 0
+       or rec_h.proargtypes <> '25 1009'::oidvector then
+      raise exception 'rebac: narrow_hook "%" is missing, not (text, text[]), or not owned by schema rebac''s owner',
+        rec_h.fn using errcode = '42501';
+    end if;
     -- A membership removed narrows what its node holds, for that member.
     for rec_p in select x.tenant, array_agg(distinct x.container) as containers from (
                    select tenant, container from rebac_narrow_pairs
                    union select m.tenant, r.container from rebac_narrow_members m
                    join rebac.readable r on r.tenant = m.tenant and r.principal = m.node) x
                  group by x.tenant loop
-      execute format('select %s($1, $2)', rec_h.fn::regproc) using rec_p.tenant, rec_p.containers;
+      execute format('select %I.%I($1::text, $2::text[])', rec_h.nspname, rec_h.proname)
+        using rec_p.tenant, rec_p.containers;
     end loop;
   end loop;
   perform pg_notify('rebac_narrowed', '');
@@ -1581,7 +1609,7 @@ begin
   select array_agg(seq order by seq) into seqs
   from rebac.outbox where committed_xid = pg_current_xact_id() and seq > upto;
   if seqs is null then return 0; end if;
-  perform rebac.storage_narrow();
+  perform rebac.storage_event('narrow');
   perform set_config('rebac._narrowed_upto', seqs[cardinality(seqs)]::text, true);
   return rebac.narrow_seqs(seqs);
 end $$;

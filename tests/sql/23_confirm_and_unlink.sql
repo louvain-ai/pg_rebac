@@ -112,10 +112,10 @@ select t.raises($$create trigger x after delete on mine for each row execute fun
                 '42501', 'it cannot attach the owner''s trigger to its own table');
 reset role;
 select t.eq(t.set_of('ana'), array['c1'], 'ana still reads');
-select t.eq((select array_agg(p.oid::regprocedure::text order by 1) from pg_proc p
+select t.eq((select coalesce(array_agg(p.oid::regprocedure::text order by 1), '{}') from pg_proc p
              where p.pronamespace = 'rebac'::regnamespace and p.prosecdef
-               and has_function_privilege('public', p.oid, 'execute')), array['rebac.storage_narrow()'],
-            'no SECURITY DEFINER function of rebac runs for PUBLIC but the one that only narrows');
+               and has_function_privilege('public', p.oid, 'execute')), '{}'::text[],
+            'no SECURITY DEFINER function of rebac runs for PUBLIC');
 
 -- 7. And the application that links identities, with rights on rebac.subject alone, still fires it.
 insert into rebac.subject (tenant, principal, subject, trusted) values ('acme', 'cy', 'user:acme/slack_C', true);

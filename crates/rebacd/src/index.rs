@@ -3,7 +3,7 @@
 //! The projection is kept whichever storage serves, so a storage's daemon half is an index beside it, not in its
 //! place. An index widens only from Watch, in revision order: the applier hands it each message, before
 //! `rebac.apply_watch` records it, in the same transaction. Its removals reach it at commit, in SQL, through its hook
-//! (`rebac.storage_narrow`). A build carries its indexes from the start (`crate::cli::main`); this repository's carries
+//! (`rebac.storage_event('narrow')`). A build carries its indexes from the start (`crate::cli::main`); this repository's carries
 //! none, and refuses to run beside a storage it does not carry (`check_carried`).
 
 use crate::authzed::api::v1::WatchResponse;
@@ -33,7 +33,7 @@ pub struct Verdict {
 }
 
 pub trait Index: Send + Sync {
-    /// Its storage's name in `rebac.storage`, and its table in `rebac.toml` (`[index.<name>]`).
+    /// Its storage's name in `rebac.storages()` (`rebac.hook_<name>(text)`), and its table in `rebac.toml` (`[index.<name>]`).
     fn name(&self) -> &'static str;
 
     /// Refuses a configuration it cannot be kept current under. `rebacd run` asks before any loop starts.
@@ -97,7 +97,7 @@ pub fn carried<'a>(ctx: &'a Ctx, name: &str) -> anyhow::Result<&'a dyn Index> {
         })
 }
 
-/// A storage installed in the database (`rebac.storage`) or configured in `rebac.toml` (`[index.<name>]`) that this
+/// A storage installed in the database (`rebac.storages()`) or configured in `rebac.toml` (`[index.<name>]`) that this
 /// daemon does not carry would not be kept: its index would fall behind while it served. So `rebacd run` refuses,
 /// naming it, before anything else; then each index it carries checks its own configuration.
 pub async fn check_carried(ctx: &Ctx) -> anyhow::Result<()> {
@@ -106,7 +106,7 @@ pub async fn check_carried(ctx: &Ctx) -> anyhow::Result<()> {
         .get()
         .await?
         .query(
-            "select name from rebac.storage where name <> 'projection' order by name collate \"C\"",
+            "select x from rebac.storages() x where x <> 'projection' order by x collate \"C\"",
             &[],
         )
         .await?
@@ -116,7 +116,7 @@ pub async fn check_carried(ctx: &Ctx) -> anyhow::Result<()> {
     let lacking = |name: &str| !ctx.indexes.iter().any(|i| i.name() == name);
     if let Some(name) = installed.iter().find(|n| lacking(n)) {
         anyhow::bail!(
-            "storage {name:?} is installed in this database (rebac.storage), and this rebacd does not carry its index \
+            "storage {name:?} is installed in this database (rebac.storages()), and this rebacd does not carry its index \
              (it carries: {}): run the rebacd built with it",
             names(ctx)
         );

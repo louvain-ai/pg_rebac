@@ -15,7 +15,7 @@ role="rebac_t_owner_$$"
 if [ -n "$owner" ]; then
   psql "$base/postgres" -qAt -c "create role $role login nosuperuser password 'owner'" >/dev/null
   # The roles 06 and 12 switch to, created by a superuser and granted to the owner, as an administrator would.
-  for r in rebac_test_app rebac_t_app rebac_t_trusted rebac_t_untrusted; do
+  for r in rebac_test_app rebac_t_app rebac_t_trusted rebac_t_untrusted rebac_t_daemon; do
     psql "$base/postgres" -qAt -c "do \$\$ begin if not exists (select 1 from pg_roles where rolname = '$r') then create role $r; end if; end \$\$" \
       -c "grant $r to $role" >/dev/null
   done

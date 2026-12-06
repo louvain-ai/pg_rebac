@@ -1854,9 +1854,11 @@ async fn a_daemon_refuses_what_it_does_not_carry() {
         .await
         .unwrap();
     tokio::spawn(conn);
-    db.batch_execute("insert into rebac.storage (name) values ('other')")
-        .await
-        .unwrap();
+    db.batch_execute(
+        "create function rebac.hook_other(event text) returns void language sql as $$ $$",
+    )
+    .await
+    .unwrap();
     let (refused, said) = refused_at_start(&url, None, "", &["run"]).await;
     assert!(refused, "a storage installed and not carried");
     assert!(
